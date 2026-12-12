@@ -573,10 +573,26 @@ memory-management code or in a user program, within a millisecond of its last sa
 and never answers an NMI again. Linux runs at EL1 under Qualcomm's hypervisor, and the
 external debug registers that could show where the core is are locked by the firmware
 (reading them resets the phone). The fault is below the kernel, in the SoC or its
-firmware; the build can only avoid the conditions that set it off.
+firmware.
+
+**Where it comes from.** The crash needs RAM truly exhausted (page reclaim running), not
+just disk traffic: broadcast TLB invalidations, page migration, cache-line contention and
+pages recycled through the page cache, each with heavy disk I/O, all ran 10 minutes
+clean. What exhaustion changes is where pages come from: only then does the allocator
+take RAM below 4 GB. Keeping it out of that RAM stopped the crash, and bisecting it
+(`tools/wedge/rangehold.ko` holds a physical range away from the allocator) narrowed it
+to `0xa0000000`-`0xbbafffff`: the RAM the UEFI firmware used before Linux (its DXE heap,
+its allocations and the EFI runtime regions). With that range held, the swap storm that
+otherwise crashes within 5-150 s ran 15 minutes; every run that left part of it usable
+crashed. Nothing writes into it afterwards (a pattern fill stays intact under heavy disk
+I/O, `tools/wedge/rangewatch.ko`), and no firmware call runs during the storms, so how
+that RAM stops a core is still unknown.
 
 **What the build does about it:**
 
+- The device tree reserves that RAM (`patches/0005-reserve-uefi-ram.patch`), so Linux
+  never hands it out: about 430 MB less usable memory (`MemTotal` 7.19 GB instead of
+  7.63 GB on the 8 GB phone).
 - `/etc/sysctl.d/60-r8q-server.conf` keeps a 256 MB reserve of free memory and wakes the
   kernel's background reclaim earlier (`vm.min_free_kbytes = 262144`,
   `vm.watermark_scale_factor = 400`). With this, the swap test above ran 16 minutes
