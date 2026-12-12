@@ -59,6 +59,7 @@ Build the programs on the phone: `gcc -O2 -o memchurn memchurn.c`, `gcc -O2 -o k
 
 Without the network log: `insmod wedgesamp.ko panic_on_silent=1`, run the load, and after
 the reboot read `/var/lib/systemd/pstore/dmesg-ramoops-*` (the record has ECC, so it
-survives the reset).
+survives the reset). `tools/stress/run.sh` does all of this from the host and reports
+whether the phone survived.
 
 Keep the number of swap tests low: one run writes tens of GB of swap to the phone's flash.

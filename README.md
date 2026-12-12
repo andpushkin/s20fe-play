@@ -507,6 +507,13 @@ the hottest CPU sensor stays near 50 °C on average and peaks at 73 °C. On the 
 MNN and llama.cpp both average 78 °C and peak at 86 °C. Neither throttled: the trip
 points are 85 °C and 90 °C, and the clocks stayed at their maximum.
 
+Served for 30 minutes (`tools/stress/chat-cycle.sh`: the model loaded 5 times, 10
+answers of 512 tokens, on the charger, room temperature), the GPU sensors average 75 °C
+and peak at 84 °C, the hottest CPU sensor at 83 °C, the memory at 80 °C. The GPU
+throttled one step (587 to 525 MHz) for about 2 minutes in all; generation stayed at
+3.5 tokens/s from the first answer to the last. The battery sensor reads a constant
+26 °C, so it is probably not a real reading.
+
 **Answers** (12 short questions with one right answer, greedy decoding, thinking
 off): MNN CPU 11, MNN GPU 10, llama.cpp Q4_0 9. All three wrote working `is_prime`
 and `fib` functions. The GPU computes in fp16, so its greedy answers can differ from
@@ -607,16 +614,22 @@ that RAM stops a core is still unknown.
   until `SWAP_SIZE=0` in `/etc/s20fe/swap.conf` and a reboot (zram is used first either
   way).
 
-With the first two, repeated GPU loads of Ornith-9B (llm_bench with `-load true`, several loads
-per run) went 37 minutes before a crash, against about 3.5 minutes without them. That
-is better, not fixed. In practice:
+Before the reservation, the sysctl and page-cache steps let repeated GPU loads of
+Ornith-9B (llm_bench with `-load true`, several loads per run) go 37 minutes before a
+crash, against about 3.5 minutes without them. With the reservation, and with the
+sysctl step switched off, the same loads ran 45 minutes (8 loads) and the swap storm on
+the disk 15 minutes without a crash; a 30-minute chat test with the shipped settings (5
+model loads, 10 answers of 512 tokens) ran clean too. Since how that RAM stops a core is
+not understood, the other steps stay, and these habits still help:
 
 - Load a model once and keep the chat open; do not reload in a loop.
 - Do not start other memory-hungry programs while a model is loading.
 - A smaller model leaves more room: Qwen3-4B needs 2.3 GB instead of 4.5 GB.
 
 The test tools (an NMI sampler that prints the last moments of a frozen core, a log
-server that keeps working while RAM is full, RAM and DMA sweeps) are in `tools/wedge/`.
+server that keeps working while RAM is full, RAM and DMA sweeps) are in `tools/wedge/`;
+the stress runs above (swap storm, GPU loads, chat with a temperature log) are in
+`tools/stress/`.
 
 ## Configuration (`config.env`)
 
@@ -690,6 +703,7 @@ keys/                 public keys phones trust: releases (cloudupdate) and the a
 scripts/              build, flash, install and update steps; packages and the apt repository
                       (build-debs, build-apt-repo, install-debs); LLM on the GPU (mnn-build, llm-convert, llm-chat)
 tools/wedge/          tools used to study the crashes when memory runs out
+tools/stress/         stress and heat test runs on the phone, started from the host
 windows/              USB bridge helper for WSL
 ```
 
