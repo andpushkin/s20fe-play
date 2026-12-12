@@ -1,1 +1,1 @@
-obj-m := wedgesamp.o ramsweep.o dmasweep.o cmahold.o
+obj-m := wedgesamp.o ramsweep.o dmasweep.o cmahold.o rangehold.o rangewatch.o memlat.o
