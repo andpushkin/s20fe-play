@@ -9,8 +9,9 @@ A swap storm on the disk with the kernel's default reserve crashed in 5-150 s
 in every run. Keeping the allocator out of all of ZONE_DMA
 (vm.lowmem_reserve_ratio) ran 10 + 15 minutes without a crash; holding only
 0xa0000000-0xbbafffff (tools/wedge/rangehold.ko) ran 15 minutes; leaving only
-the 1 GB at 0xc0000000 usable ran 10 minutes, while every run that left part
-of 0xa0000000-0xbbafffff usable crashed. That range is what the UEFI firmware
+the 1 GB at 0xc0000000 usable ran 10 minutes, while leaving only
+0xa0000000-0xbbafffff usable crashed within about 3 minutes (smaller slices of
+it crashed or survived: not a single bad page). That range is what the UEFI firmware
 (Project Silicium) used before Linux: its DXE heap at 0xa0000000, its pool and
 page allocations, the EFI runtime regions and configuration tables. Nothing
 writes into it afterwards (a pattern fill stayed intact under heavy disk I/O),

@@ -583,8 +583,9 @@ take RAM below 4 GB. Keeping it out of that RAM stopped the crash, and bisecting
 (`tools/wedge/rangehold.ko` holds a physical range away from the allocator) narrowed it
 to `0xa0000000`-`0xbbafffff`: the RAM the UEFI firmware used before Linux (its DXE heap,
 its allocations and the EFI runtime regions). With that range held, the swap storm that
-otherwise crashes within 5-150 s ran 15 minutes; every run that left part of it usable
-crashed. Nothing writes into it afterwards (a pattern fill stays intact under heavy disk
+otherwise crashes within 5-150 s ran 15 minutes, while leaving only that range usable
+below 4 GB crashed it within about 3 minutes (smaller slices of it crashed or survived,
+so it is not a single bad page). Nothing writes into it afterwards (a pattern fill stays intact under heavy disk
 I/O, `tools/wedge/rangewatch.ko`), and no firmware call runs during the storms, so how
 that RAM stops a core is still unknown.
 
