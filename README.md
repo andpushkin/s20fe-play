@@ -637,6 +637,8 @@ the stress runs above (swap storm, GPU loads, chat with a temperature log) are i
 camera recorder in Docker, with YOLO11 object detection on the Adreno 650 through
 LiteRT and Vulkan (about 18 ms per frame for yolo11n). `./run.sh` builds the image
 and starts it; the folder's README has the setup and the speed comparisons.
+`./qwen.sh` sets up Qwen3.5-2B on the GPU (OpenCL) as an LLM that fits in RAM next to
+Frigate; Ornith-9B does not.
 
 ## Configuration (`config.env`)
 

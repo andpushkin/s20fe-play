@@ -62,6 +62,34 @@ Also tried, slower or not working:
 
 ## Sharing the phone with an LLM
 
+Ornith-1.5-9B needs about 5.4 GB of the 7 GB RAM and does not fit while Frigate runs.
+[qwen.sh](qwen.sh) sets up a smaller Qwen3.5 on the GPU (MNN, OpenCL) that does:
+
+```sh
+./qwen.sh get 2B            # taobao-mnn/Qwen3.5-2B-MNN (1.3 GB, already 4-bit MNN) -> ~/models,
+                            # plus gpu.json: backend opencl, thinking off
+./qwen.sh chat 2B           # chat on the GPU (llm-chat); add a question for one answer
+./qwen.sh run 2B prompt.txt # llm_demo with gpu.json and the OpenCL library, by hand
+./qwen.sh serve 2B          # the llm-serve service on port 8000 loads Qwen3.5-2B instead of Ornith
+./qwen.sh serve ornith      # back to Ornith (stop Frigate first)
+./qwen.sh bench 2B          # Frigate alone vs Frigate + the LLM nonstop, 150 s each
+```
+
+Sizes: `0.8B`, `2B` (default), `4B`. To convert a model yourself instead of downloading
+a converted one, use `make llm-convert MODEL=Qwen/Qwen3.5-2B` on the PC
+([main README](../../README.md#build-and-convert-from-the-pc-qwen35-and-ornith-models)).
+
+| | Qwen3.5-2B | Qwen3.5-4B | Ornith-1.5-9B |
+|---|---|---|---|
+| prefill / generation, GPU, Frigate stopped | 101 / 12.1 tok/s | | 20–22 / 3.7 tok/s |
+| generation with Frigate running | 10–12 tok/s | 5.6–5.8 tok/s | does not fit |
+| lowest free RAM with Frigate | 2.0 GB | 0.4 GB (use `-x 4096`) | |
+| 28 test questions, thinking off | 20 / 28 (90 s) | | 22 / 28 (447 s) |
+
+Thinking mode is off for the small models: Qwen3.5-2B tends to loop when it thinks.
+
+### YOLO on the GPU or the CPU
+
 Frigate (test camera, yolo11n 320) for 150 s, alone and with Qwen3.5-2B (MNN, OpenCL
 on the GPU, llm_bench pp512+tg128 in a loop). Times are Frigate's own detector times.
 
