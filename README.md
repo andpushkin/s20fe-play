@@ -631,6 +631,13 @@ server that keeps working while RAM is full, RAM and DMA sweeps) are in `tools/w
 the stress runs above (swap storm, GPU loads, chat with a temperature log) are in
 `tools/stress/`.
 
+## Home automation: Frigate with YOLO on the GPU
+
+[home-automation/frigate](home-automation/frigate/) runs the [Frigate](https://frigate.video)
+camera recorder in Docker, with YOLO11 object detection on the Adreno 650 through
+LiteRT and Vulkan (about 18 ms per frame for yolo11n). `./run.sh` builds the image
+and starts it; the folder's README has the setup and the speed comparisons.
+
 ## Configuration (`config.env`)
 
 | Variable | Meaning |
@@ -704,6 +711,7 @@ scripts/              build, flash, install and update steps; packages and the a
                       (build-debs, build-apt-repo, install-debs); LLM on the GPU (mnn-build, llm-convert, llm-chat)
 tools/wedge/          tools used to study the crashes when memory runs out
 tools/stress/         stress and heat test runs on the phone, started from the host
+home-automation/      services that run on the phone in Docker (frigate: cameras + YOLO on the GPU)
 windows/              USB bridge helper for WSL
 ```
 

@@ -1,0 +1,63 @@
+# Frigate config for the S20 FE: YOLO11 on the Adreno 650 GPU.
+# Copy to the config directory used by run.sh (FRIGATE_CONFIG, default ~/frigate/config).
+
+mqtt:
+  enabled: false
+
+detectors:
+  gpu:
+    type: litert_gpu          # plugin/litert_gpu.py
+    use_gpu: true             # false = LiteRT on the CPU
+
+model:
+  path: /models/yolo11n_320.tflite   # also built: /models/yolo11s_320.tflite
+  model_type: yolo-generic
+  width: 320
+  height: 320
+  input_tensor: nhwc
+  input_pixel_format: rgb
+  input_dtype: float                 # RGB / 255
+  labelmap_path: /labelmap/coco-80.txt
+
+objects:
+  track:
+    - person
+    - bicycle
+    - car
+    - motorcycle
+    - dog
+    - cat
+
+# Frigate stores tracked objects only when snapshots or recordings are on.
+snapshots:
+  enabled: true
+  bounding_box: true
+  retain:
+    default: 3
+
+record:
+  enabled: true
+  continuous:
+    days: 0
+  alerts:
+    retain:
+      days: 3
+  detections:
+    retain:
+      days: 3
+
+cameras:
+  # Replace with your camera, e.g. rtsp://user:pass@192.168.1.50:554/stream1
+  test_cam:
+    enabled: true
+    ffmpeg:
+      inputs:
+        - path: /media/frigate/people.mp4
+          input_args: -re -stream_loop -1 -fflags +genpts
+          roles:
+            - detect
+    detect:
+      enabled: true
+      width: 640
+      height: 360
+      fps: 5
