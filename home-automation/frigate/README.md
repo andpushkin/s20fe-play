@@ -60,6 +60,32 @@ Also tried, slower or not working:
 | MNN / ONNX Runtime pip wheels | CPU only |
 | LiteRT Qualcomm NPU | needs Qualcomm QNN and the CDSP, which is disabled |
 
+## Sharing the phone with an LLM
+
+Frigate (test camera, yolo11n 320) for 150 s, alone and with Qwen3.5-2B (MNN, OpenCL
+on the GPU, llm_bench pp512+tg128 in a loop). Times are Frigate's own detector times.
+
+| YOLO on | LLM | YOLO ms | detections/s | LLM prefill / generation tok/s | max temp |
+|---|---|---|---|---|---|
+| GPU | none | 33 | 7.6 | | 50 °C |
+| GPU | GPU | 74 (peaks 235) | 6.3 | 95 / 9.7–10.6 | 63 °C |
+| CPU, 4 big cores | none | 68 | 7.0 | | 59 °C |
+| CPU, 4 big cores | GPU | 55 | 6.5 | 100 / 12.2 | 77 °C |
+
+Qwen3.5-2B alone: 101 / 12.1 tok/s. No objects were missed in any run.
+
+- **YOLO on the GPU** is twice as fast while nothing else uses the GPU, but when the LLM
+  runs both share the GPU: YOLO slows down with long peaks, and the LLM loses about 20 %.
+- **YOLO on the CPU** (`use_gpu: false`, `cpu_threads: 4`, `cpu_affinity: [4, 5, 6, 7]`)
+  leaves the GPU to the LLM, which then runs at full speed.
+- In Frigate the CPU detector is 2 × slower than a nonstop benchmark (30 ms): Frigate
+  sends a few frames a second, and the `schedutil` governor keeps the big cores at
+  0.7–1.4 GHz instead of 2.4 GHz. It gets *faster* when the LLM keeps the CPU busy.
+  Fixing this needs root (governor or minimum frequency); the kernel has no `uclamp`.
+  2 threads on cores 6–7 were slower (60–110 ms).
+- Do not run YOLO on the GPU and the LLM on the CPU: the phone froze and rebooted.
+- Ornith-9B does not fit next to Frigate: it needs about 5.4 GB of the 7 GB RAM.
+
 ## Notes
 
 - CPU inference on this big.LITTLE SoC must use the 4 big cores only: spreading over all

@@ -19,7 +19,8 @@ Config:
 """
 
 import logging
-from typing import Literal
+import os
+from typing import Literal, Optional
 
 import cv2
 import numpy as np
@@ -45,6 +46,18 @@ class LiteRTGpuDetectorConfig(BaseDetectorConfig):
         title="Use the GPU",
         description="Run on the GPU (with CPU fallback for unsupported ops). False runs on the CPU only.",
     )
+    cpu_threads: int = Field(
+        default=4,
+        title="CPU threads",
+        description="Threads for CPU inference (use_gpu: false, or ops the GPU cannot run). "
+        "LiteRT's own default is 1 thread, about 3x slower for YOLO11n on the 4 big cores.",
+    )
+    cpu_affinity: Optional[list[int]] = Field(
+        default=None,
+        title="CPU cores",
+        description="Pin the detector process to these cores, e.g. [4, 5, 6, 7] for the "
+        "big cores of SM8250. Unset leaves the scheduler free to use any core.",
+    )
     score_threshold: float = Field(
         default=0.25,
         title="Minimum score",
@@ -64,13 +77,23 @@ class LiteRTGpu(DetectionApi):
         super().__init__(detector_config)
         from ai_edge_litert.compiled_model import CompiledModel
         from ai_edge_litert.hardware_accelerator import HardwareAccelerator as HA
+        from ai_edge_litert.options import CpuOptions, Options
 
         self.score_threshold = detector_config.score_threshold
         self.iou_threshold = detector_config.iou_threshold
         accel = (HA.GPU | HA.CPU) if detector_config.use_gpu else HA.CPU
         path = detector_config.model.path
 
-        self.model = CompiledModel.from_file(path, hardware_accel=accel)
+        # Runs in the detector's own process, so this pins only the detector
+        # (and the LiteRT worker threads it creates below).
+        if detector_config.cpu_affinity:
+            os.sched_setaffinity(0, set(detector_config.cpu_affinity))
+
+        options = Options(
+            hardware_accelerators=accel,
+            cpu_options=CpuOptions(num_threads=detector_config.cpu_threads),
+        )
+        self.model = CompiledModel.from_file(path, options=options)
         self.inputs = self.model.create_input_buffers(0)
         self.outputs = self.model.create_output_buffers(0)
 
@@ -84,7 +107,8 @@ class LiteRTGpu(DetectionApi):
             )
         logger.info(
             f"LiteRT loaded {path}: {self.width}x{self.height} -> "
-            f"{self.output_size // self.anchors} x {self.anchors}, gpu={detector_config.use_gpu}"
+            f"{self.output_size // self.anchors} x {self.anchors}, gpu={detector_config.use_gpu}, cpu_threads={detector_config.cpu_threads}, "
+            f"cores={sorted(os.sched_getaffinity(0))}"
         )
 
     def detect_raw(self, tensor_input: np.ndarray) -> np.ndarray:
