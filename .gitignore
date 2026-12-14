@@ -1,2 +1,4 @@
 /work/
 /config.env
+__pycache__/
+*.pyc
