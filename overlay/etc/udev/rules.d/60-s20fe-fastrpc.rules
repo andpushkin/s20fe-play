@@ -1,0 +1,4 @@
+# FastRPC (cDSP) for users in the render group, like the GPU's render node: the DSP
+# device nodes and the DMA-BUF system heap the FastRPC library allocates buffers from.
+KERNEL=="fastrpc-*", GROUP="render", MODE="0660"
+SUBSYSTEM=="dma_heap", KERNEL=="system", GROUP="render", MODE="0660"

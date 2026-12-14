@@ -1,0 +1,13 @@
+[Unit]
+Description=Compute DSP (Hexagon cDSP) for FastRPC (Samsung firmware from apnhlos)
+# Late and after the GPU: the DSP is not needed to boot, and one subsystem at a time.
+After=multi-user.target s20fe-gpu.service
+ConditionPathExists=!/dev/fastrpc-cdsp
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/s20fe-cdsp
+
+[Install]
+WantedBy=multi-user.target

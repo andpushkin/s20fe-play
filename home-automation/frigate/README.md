@@ -58,7 +58,7 @@ Also tried, slower or not working:
 | MNN OpenCL (rusticl) | 75 ms (758 ms with Mesa 25) |
 | OpenCV DNN OpenCL (rusticl) | kernels fail to build or launch |
 | MNN / ONNX Runtime pip wheels | CPU only |
-| LiteRT Qualcomm NPU | needs Qualcomm QNN and the CDSP, which is disabled |
+| LiteRT Qualcomm NPU | needs Qualcomm QNN HTP, which supports Hexagon v68 and newer; this cDSP is v66 |
 
 ## Sharing the phone with an LLM
 

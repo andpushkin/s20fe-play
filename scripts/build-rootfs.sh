@@ -172,7 +172,7 @@ options max77705_charger charge_end_threshold=$CL charge_start_threshold=$CR
 MOD
 
 # device settings and cloudupdate source
-printf 'DTB_VARIANT=%s\nGPU=%s\n' "${DTB_VARIANT:-simpledrm}" "${GPU:-yes}" > "$R/etc/s20fe/device.conf"
+printf 'DTB_VARIANT=%s\nGPU=%s\nCDSP=%s\n' "${DTB_VARIANT:-simpledrm}" "${GPU:-yes}" "${CDSP:-yes}" > "$R/etc/s20fe/device.conf"
 echo "REPO=${CLOUDUPDATE_REPO:-andrewpushkin/s20fe-play}" > "$R/etc/s20fe/cloudupdate.conf"
 # cloudupdate installs only releases signed with this key (ssh-keygen -Y verify)
 SIGNPUB="$SRC/${RELEASE_SIGNING_PUBKEY:-keys/release-signing.pub}"

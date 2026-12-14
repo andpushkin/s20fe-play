@@ -25,10 +25,11 @@ besides Docker. Flashing works from Linux, or from Windows through WSL2.
 | Power | battery held at 75–80 % while plugged in (adjustable), charge current capped at 1 A, suspend disabled |
 | Screen | text console that shows the IP address whenever the network changes; landscape with a large font; turns off after 1 min (AMOLED burn-in), on again by touch or any button |
 | GPU | Adreno 650 for compute: OpenCL 3.1 (Mesa rusticl) and Vulkan (Mesa turnip), e.g. to run LLMs ([below](#gpu-and-local-llms-opencl)) |
+| DSP | Hexagon 698 compute DSP (cDSP, v66 with HVX) through FastRPC on `/dev/fastrpc-cdsp` ([below](#compute-dsp-hexagon-cdsp)) |
 | Login | `ubuntu` / `ubuntu` (change it with `passwd`), SSH key or password |
 | Updates | `sudo apt update && sudo apt upgrade` installs new versions of the phone's own packages (kernel, system files, GPU LLM engine) from GitHub CI; `cloudupdate` reinstalls the whole system from it; `make update` installs your own build. No download mode or button presses. |
 
-**Not supported:** cellular modem, camera, audio, the NPU and the Hexagon DSPs, GPU graphics
+**Not supported:** cellular modem, camera, audio, the NPU, the audio and sensor DSPs, GPU graphics
 output (the screen is a text console). This is a headless server.
 
 ## How it boots
@@ -535,8 +536,9 @@ The GPU numbers do not depend on it.
   backend refuses this GPU (it is written for Qualcomm's Android driver and newer
   Adrenos). Its Vulkan backend runs, but at under 1 token/s: its matrix kernels are slow
   on turnip. MNN's Vulkan backend crashes or gives wrong output.
-- **NPU and DSP.** Mainline Linux has no driver for the SM8250 NPU, and the Hexagon 698
-  DSP is older than what the existing LLM backends support.
+- **NPU and DSP.** Mainline Linux has no driver for the SM8250 NPU. The Hexagon 698
+  compute DSP runs ([Compute DSP](#compute-dsp-hexagon-cdsp)), but it is older (v66) than
+  what the existing LLM backends support.
 
 ### Crashes when memory runs out
 
@@ -630,6 +632,53 @@ The test tools (an NMI sampler that prints the last moments of a frozen core, a 
 server that keeps working while RAM is full, RAM and DMA sweeps) are in `tools/wedge/`;
 the stress runs above (swap storm, GPU loads, chat with a temperature log) are in
 `tools/stress/`.
+
+## Compute DSP (Hexagon cDSP)
+
+The Snapdragon 865's compute DSP (Hexagon 698: v66 with four 128-byte HVX vector units)
+runs your own code through FastRPC, the way Android apps offload work to it. The phone's
+NPU block (NPU230) is a separate unit that mainline Linux has no driver for.
+
+**What the build does** (`CDSP=yes` in `config.env`, the default):
+
+- `s20fe-cdsp.service` (late in boot, after the GPU) copies the **Samsung-signed cDSP
+  firmware** from the phone's `apnhlos` partition and the DSP-side FastRPC shells and
+  libraries from its `dsp` partition (to `/usr/lib/firmware/qcom/sm8250/Samsung/r8q/` and
+  `/usr/lib/dsp/cdsp/`), then loads `qrtr_smd`, `qcom_pd_mapper`, `fastrpc` and
+  `qcom_q6v5_pas` in that order. `journalctl -u s20fe-cdsp` shows what it did.
+- `/dev/fastrpc-cdsp` and `/dev/dma_heap/system` belong to the `render` group, like the GPU.
+- To turn it off: `CDSP=no` in `/etc/s20fe/device.conf`. If a start of the DSP ever takes the
+  phone down, the next boot skips it until `/var/lib/s20fe/cdsp-starting` is removed.
+
+**Why it needed changes** (`patches/0006`, `patches/0007`):
+
+| Problem | Fix |
+|---|---|
+| TrustZone accepts Samsung's cDSP image but refuses to load it at upstream's `cdsp_mem` (`0x87800000`, inside RAM the UEFI firmware reserves): "error -22 setting up firmware" | the cDSP uses the 44 MiB `adsp_mem` carveout; the audio DSP, unused here, is off |
+| the DSP never answers a request to create a process | `qrtr_smd` and the in-kernel PD mapper must run before it boots |
+| Samsung's v66 firmware lacks the `INIT_MEM_MAP` method that Qualcomm's FastRPC library uses for every buffer a DSP process maps | `fastrpc` falls back to the legacy `INIT_MMAP` message |
+| loading code on the DSP fails at random | the cDSP's FastRPC context banks are `dma-coherent` (the library does no cache maintenance) |
+
+**Using it.** The FastRPC library is [qualcomm/fastrpc](https://github.com/qualcomm/fastrpc)
+(`./gitcompile --prefix=...`, needs autoconf, automake, libtool, libyaml-dev, libbsd-dev).
+DSP code can be built with upstream LLVM, no Hexagon SDK:
+
+```sh
+clang --target=hexagon-unknown-none-elf -mv66 -mhvx -mhvx-length=128b -G0 -O2 -fPIC -c foo_skel.c
+ld.lld -shared -soname libfoo_skel.so --hash-style=sysv --no-rosegment -z norelro \
+  -z max-page-size=0x1000 -z separate-loadable-segments -z nognustack -o libfoo_skel.so foo_skel.o
+truncate -s %8192 libfoo_skel.so   # the DSP loader maps whole pages of the file
+```
+
+- The skeleton exports `foo_skel_handle_invoke(uint64_t h, uint32_t sc, remote_arg *pra)`:
+  method 0 opens (write a handle into the out-handle argument), method 1 closes, the rest
+  are yours. The CPU side opens it with `remote_handle64_open("file:///libfoo_skel.so?foo_skel_handle_invoke&_modver=1.0&_dom=cdsp", &h)`
+  after `remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, ...)` (an unsigned process
+  needs no Qualcomm signature), and calls `remote_handle64_invoke`. The old
+  `remote_handle_open` API does not work on this firmware.
+- `DSP_LIBRARY_PATH` lists where the CPU side looks for `libfoo_skel.so`.
+- HVX: `qurt_hvx_lock(1)` (128-byte mode) before vector code, `qurt_hvx_unlock()` after.
+- Qualcomm's ready-made AI runtimes (QNN HTP, llama.cpp's Hexagon backend) need v68 or newer.
 
 ## Home automation: Frigate with YOLO on the GPU
 

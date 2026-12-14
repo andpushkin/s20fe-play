@@ -1,0 +1,68 @@
+#!/bin/sh
+# Start the compute DSP (cDSP: Hexagon 698, v66 with HVX) for FastRPC on /dev/fastrpc-cdsp.
+#
+# The cDSP needs Samsung-signed firmware: TrustZone refuses Qualcomm's generic image.
+# Every phone has the signed copy on its apnhlos partition, and the DSP-side FastRPC
+# shells and libraries (fastrpc_shell_unsigned_3, ...) on its dsp partition, so they are
+# copied from there (they cannot ship in the build). The rootfs update replaces
+# /usr/lib/firmware, so this runs again after each update.
+#
+# Order matters: qrtr_smd and qcom_pd_mapper must be up before the DSP boots, or the DSP
+# never answers a request to create a user process. Module autoloading is off on this
+# phone, so each module is loaded here by name.
+set -eu
+[ -r /etc/s20fe/device.conf ] && . /etc/s20fe/device.conf
+[ "${CDSP:-yes}" = yes ] || { echo "s20fe-cdsp: CDSP=${CDSP} in /etc/s20fe/device.conf, not starting the cDSP"; exit 0; }
+
+F=/usr/lib/firmware/qcom/sm8250/Samsung/r8q
+L=/usr/lib/dsp/cdsp
+
+copy_from() { # <partlabel> <fstype> <command run with $M as the mount point>
+  M=$(mktemp -d)
+  mount -o ro,nodev,nosuid,noexec -t "$2" "/dev/disk/by-partlabel/$1" "$M"
+  rc=0; eval "$3" || rc=$?
+  umount "$M"; rmdir "$M"
+  return $rc
+}
+
+if [ ! -s "$F/cdsp.mbn" ]; then
+  # the .mdt is renamed to the .mbn name in the device tree; the segments keep theirs
+  copy_from apnhlos vfat '[ -s "$M/image/cdsp.mdt" ] &&
+    install -Dm644 "$M/image/cdsp.mdt" "$F/cdsp.mbn" &&
+    for s in "$M"/image/cdsp.b[0-9][0-9]; do install -m644 "$s" "$F/"; done' || {
+    echo "s20fe-cdsp: no cdsp.mdt in apnhlos:/image, not starting the cDSP" >&2; exit 1; }
+  echo "s20fe-cdsp: installed the Samsung-signed cDSP firmware from apnhlos"
+fi
+
+if [ ! -s "$L/fastrpc_shell_unsigned_3" ]; then
+  copy_from dsp ext4 '[ -d "$M/cdsp" ] && install -d "$L" && cp -a "$M/cdsp/." "$L/"' || {
+    echo "s20fe-cdsp: no cdsp/ on the dsp partition, not starting the cDSP" >&2; exit 1; }
+  echo "s20fe-cdsp: installed the cDSP FastRPC shells and libraries from the dsp partition"
+fi
+
+# Boot-loop guard: the marker exists only while the DSP is being started. If it is still
+# there at the next boot, that start took the phone down, so do not try again until the
+# marker is removed by hand.
+G=/var/lib/s20fe/cdsp-starting
+if [ -e "$G" ]; then
+  echo "s20fe-cdsp: the last cDSP start did not finish (the phone restarted?); skipping." >&2
+  echo "s20fe-cdsp: remove $G to try again." >&2
+  exit 1
+fi
+install -d /var/lib/s20fe && : > "$G" && sync
+
+modprobe qrtr_smd
+modprobe qcom_pd_mapper
+modprobe fastrpc
+modprobe qcom_q6v5_pas
+
+for i in $(seq 100); do
+  for r in /sys/class/remoteproc/remoteproc*; do
+    [ "$(cat "$r/name" 2>/dev/null)" = cdsp ] && [ "$(cat "$r/state")" = running ] && [ -e /dev/fastrpc-cdsp ] && {
+      rm -f "$G"; echo "s20fe-cdsp: cDSP running, /dev/fastrpc-cdsp ready"; exit 0; }
+  done
+  sleep 0.1
+done
+rm -f "$G"
+echo "s20fe-cdsp: the cDSP did not come up within 10 s" >&2
+exit 1

@@ -3,7 +3,7 @@ set -e
 # the services the image build used to enable
 UNITS="r8q-battery.service r8q-touch.service r8q-wifi.service r8q-usb-gadget.service
   s20fe-ip-notify.service s20fe-screen.service s20fe-console.service s20fe-gpu.service
-  s20fe-reinstall.service"
+  s20fe-cdsp.service s20fe-reinstall.service"
 if [ "$1" = configure ]; then
   if [ -z "${2:-}" ]; then
     systemctl enable $UNITS swapfile.swap s20fe-zram.service >/dev/null 2>&1
@@ -11,6 +11,9 @@ if [ "$1" = configure ]; then
     # an upgrade from a version without them: enable the units it adds
     if dpkg --compare-versions "$2" lt 1.20261212071500; then
       systemctl enable s20fe-reinstall.service >/dev/null 2>&1
+    fi
+    if dpkg --compare-versions "$2" lt 1.20261214000000; then
+      systemctl enable s20fe-cdsp.service >/dev/null 2>&1
     fi
     if dpkg --compare-versions "$2" lt 1.20261212120000; then
       # swap.conf now decides both swaps at boot (swapfile.swap skips a missing file)
