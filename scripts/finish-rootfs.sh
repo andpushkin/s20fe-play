@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Add the kernel and the GPU LLM engine to the base rootfs, as packages:
-#   work/out/rootfs-base.tar.zst + s20fe-kernel (+ s20fe-llm) -> work/out/rootfs.tar.zst
-# s20fe-llm goes in when the MNN runtime is built (scripts/mnn-build.sh --runtime).
+#   work/out/rootfs-base.tar.zst + s20fe-kernel (+ s20fe-llm, s20fe-cdsp) -> work/out/rootfs.tar.zst
+# s20fe-llm goes in when the MNN runtime is built (scripts/mnn-build.sh --runtime),
+# s20fe-cdsp when FastRPC is built (scripts/cdsp-build.sh).
 # Runs in the builder container as root (--privileged: binfmt + chroot).
 . "$(dirname "$0")/lib.sh"
 . "$(dirname "$0")/chroot.sh"
@@ -23,6 +24,13 @@ if [ -x "$WORK/mnn/phone/llm_demo" ]; then
   DEBS+=("$OUTD"/debs/s20fe-llm_*.deb)
 else
   warn "no MNN runtime in work/mnn/phone (scripts/mnn-build.sh --runtime): the image has no s20fe-llm"
+fi
+if [ -x "$WORK/cdsp/phone/usr/bin/cdsp-hello" ]; then
+  log "s20fe-cdsp package"
+  "$SRC/scripts/build-debs.sh" cdsp
+  DEBS+=("$OUTD"/debs/s20fe-cdsp_*.deb)
+else
+  warn "no FastRPC build in work/cdsp/phone (scripts/cdsp-build.sh): the image has no s20fe-cdsp"
 fi
 register_qemu_binfmt
 mkdir -p "$R/tmp/debs"; cp "${DEBS[@]}" "$R/tmp/debs/"

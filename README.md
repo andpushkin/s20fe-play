@@ -122,13 +122,14 @@ phone's Wi-Fi MAC address (`WIFI_MAC` in `config.env`, which stays the same acro
 
 ### With apt: the phone's packages
 
-Everything this project adds to Ubuntu comes as three Debian packages:
+Everything this project adds to Ubuntu comes as four Debian packages:
 
 | Package | Contents |
 |---|---|
 | `s20fe-kernel` | the kernel (with its built-in initramfs), both device trees and the kernel modules |
 | `s20fe-addons` | the files from `overlay/` (services, scripts, settings, `cloudupdate`), r8q-arch's Wi-Fi, USB and idle services, the Wi-Fi and GPU firmware, and the apt source below |
 | `s20fe-llm` | MNN built for the GPU (`/usr/lib/s20fe-llm`) and `llm-chat` ([GPU and local LLMs](#gpu-and-local-llms-opencl)) |
+| `s20fe-cdsp` | FastRPC for the compute DSP (`libcdsprpc`) and `cdsp-hello` ([Compute DSP](#compute-dsp-hexagon-cdsp)) |
 
 GitHub CI builds them on every push, puts them into the image and publishes them with
 each release, which is also a signed apt repository. The phone's apt source
@@ -659,9 +660,11 @@ NPU block (NPU230) is a separate unit that mainline Linux has no driver for.
 | Samsung's v66 firmware lacks the `INIT_MEM_MAP` method that Qualcomm's FastRPC library uses for every buffer a DSP process maps | `fastrpc` falls back to the legacy `INIT_MMAP` message |
 | loading code on the DSP fails at random | the cDSP's FastRPC context banks are `dma-coherent` (the library does no cache maintenance) |
 
-**Using it.** The FastRPC library is [qualcomm/fastrpc](https://github.com/qualcomm/fastrpc)
-(`./gitcompile --prefix=...`, needs autoconf, automake, libtool, libyaml-dev, libbsd-dev).
-DSP code can be built with upstream LLVM, no Hexagon SDK:
+**Using it.** The `s20fe-cdsp` package has the CPU side: Qualcomm's FastRPC library
+([qualcomm/fastrpc](https://github.com/qualcomm/fastrpc): `libcdsprpc`, headers in
+`/usr/include/fastrpc`, `fastrpc-healthcheck`) and `cdsp-hello`, which runs a scalar and an
+HVX computation on the DSP and checks them (`make cdsp` builds and installs it from the PC;
+CI publishes it with the others). DSP code can be built with upstream LLVM, no Hexagon SDK:
 
 ```sh
 clang --target=hexagon-unknown-none-elf -mv66 -mhvx -mhvx-length=128b -G0 -O2 -fPIC -c foo_skel.c

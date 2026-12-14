@@ -1,13 +1,14 @@
 # Builds the kernel, the GPU LLM engine and a generic Ubuntu rootfs and publishes them as
 # a signed GitHub Release. Each release is also a signed apt repository with the phone's
-# packages (s20fe-addons, s20fe-kernel, s20fe-llm): phones update with `apt upgrade`
+# packages (s20fe-addons, s20fe-kernel, s20fe-llm, s20fe-cdsp): phones update with `apt upgrade`
 # (their apt source is the latest release), or reinstall everything with `cloudupdate`.
 # The build has no personal settings (no Wi-Fi, no keys): cloudupdate keeps the
 # phone's own configuration, and the packages never contain it.
 #
 #   builder ──┬── kernel ──────┬── publish (packages into the rootfs, apt index, sign, release)
 #             └── rootfs-base ─┤
-#   llm (MNN for the phone) ───┘
+#   llm (MNN for the phone) ───┤
+#   cdsp (FastRPC for the phone) ┘
 # The builder image is cached in ghcr.io (keyed by the Dockerfile) and the kernel in
 # the Actions cache (keyed by its inputs), so a push that only changes the rootfs
 # side skips both.
@@ -37,6 +38,8 @@ on:
       - scripts/mnn-build.sh
       - scripts/mnn/**
       - scripts/llm-chat.sh
+      - scripts/cdsp-build.sh
+      - tools/cdsp/**
       - scripts/lib.sh
       - .github/workflows/build.yml
   workflow_dispatch:
@@ -133,6 +136,28 @@ jobs:
           retention-days: 1
           path: work/mnn/phone
 
+  # FastRPC for the compute DSP and cdsp-hello (arm64 cross build), for the s20fe-cdsp package.
+  # A tarball: artifacts would lose the library's .so symlinks and the executable bits.
+  cdsp:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - id: cache
+        uses: actions/cache@v6
+        with:
+          path: work/cdsp/phone.tar
+          key: cdsp-${{ hashFiles('scripts/cdsp-build.sh', 'tools/cdsp/**') }}
+      - name: Build FastRPC and cdsp-hello
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          ./scripts/cdsp-build.sh
+          tar -C work/cdsp -cf work/cdsp/phone.tar phone
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cdsp-runtime
+          retention-days: 1
+          path: work/cdsp/phone.tar
+
   rootfs-base:
     needs: builder
     runs-on: ubuntu-24.04
@@ -158,7 +183,7 @@ jobs:
             work/out/debs/s20fe-addons_*.deb
 
   publish:
-    needs: [builder, kernel, rootfs-base, llm]
+    needs: [builder, kernel, rootfs-base, llm, cdsp]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -173,7 +198,11 @@ jobs:
         with:
           name: mnn-runtime
           path: work/mnn/phone
-      - name: Install the kernel and LLM packages into the rootfs
+      - uses: actions/download-artifact@v8
+        with:
+          name: cdsp-runtime
+          path: work/cdsp
+      - name: Install the kernel, LLM and DSP packages into the rootfs
         env:
           IMAGE: ${{ needs.builder.outputs.image }}
         run: |
@@ -182,8 +211,9 @@ jobs:
           cp config.env.example config.env
           sed -i "s|^CLOUDUPDATE_REPO=.*|CLOUDUPDATE_REPO=${GITHUB_REPOSITORY}|" config.env
           chmod 755 work/mnn/phone/llm_demo work/mnn/phone/llm_bench work/mnn/phone/mnncli   # artifacts lose the x bit
+          tar -C work/cdsp -xf work/cdsp/phone.tar
           # use the downloaded kernel, base rootfs and MNN as they are
-          make -o work/out/rootfs-base.tar.zst -o work/out/Image -o work/mnn/phone/llm_demo work/out/rootfs.tar.zst
+          make -o work/out/rootfs-base.tar.zst -o work/out/Image -o work/mnn/phone/llm_demo -o work/cdsp/phone/usr/bin/cdsp-hello work/out/rootfs.tar.zst
           ls -l work/out/debs
 
       - name: Signed apt repository

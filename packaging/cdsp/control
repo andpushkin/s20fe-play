@@ -1,0 +1,15 @@
+Package: s20fe-cdsp
+Version: @VERSION@
+Architecture: arm64
+Maintainer: s20fe-play <s20fe-play@users.noreply.github.com>
+Installed-Size: @SIZE@
+Depends: s20fe-addons, libc6, libyaml-0-2, libbsd0
+Section: misc
+Priority: optional
+Homepage: https://github.com/@REPO@
+Description: FastRPC for the Galaxy S20 FE's compute DSP (Hexagon cDSP)
+ Qualcomm's FastRPC user-space library (qualcomm/fastrpc @FASTRPC@: libcdsprpc
+ and its headers, fastrpc-healthcheck), which lets programs offload code to the
+ phone's Hexagon 698 compute DSP (v66 with HVX) through /dev/fastrpc-cdsp, and
+ cdsp-hello, an example that runs a scalar and an HVX computation on the DSP.
+ The DSP itself is started by s20fe-cdsp.service (s20fe-addons).

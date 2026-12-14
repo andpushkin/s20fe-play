@@ -7,6 +7,8 @@
 #   build-debs.sh kernel   s20fe-kernel (arm64): kernel, dtbs and modules (after make kernel)
 #   build-debs.sh llm      s20fe-llm (arm64): MNN for the GPU, llm-chat and llm-serve
 #                          (after scripts/mnn-build.sh --runtime)
+#   build-debs.sh cdsp     s20fe-cdsp (arm64): FastRPC for the compute DSP, cdsp-hello
+#                          (after scripts/cdsp-build.sh)
 #
 # Versions come from the time of the last commit that changed a package's inputs, so a
 # package that did not change keeps its version and apt does not reinstall it.
@@ -157,7 +159,20 @@ llm() {
     arm64 "MNN=${MNN:0:12}"
 }
 
+cdsp() {
+  local C=$WORK/cdsp/phone D=$T/s20fe-cdsp FR
+  [ -x "$C/usr/bin/cdsp-hello" ] || die "missing work/cdsp/phone (scripts/cdsp-build.sh)"
+  FR=$(sed -n 's/^FASTRPC_COMMIT=//p' "$SRC/scripts/cdsp-build.sh")
+  mkdir -p "$D/DEBIAN"
+  cp -a --no-preserve=ownership "$C/." "$D/"
+  install -m644 "$P/cdsp/control" "$D/DEBIAN/control"
+  install -m755 "$P/cdsp/postinst" "$P/cdsp/postrm" "$D/DEBIAN/"
+  build_deb "$D" s20fe-cdsp \
+    "1.$(stamp scripts/cdsp-build.sh tools/cdsp packaging/cdsp scripts/build-debs.sh)" \
+    arm64 "FASTRPC=${FR:0:12}"
+}
+
 case "${1:-}" in
-  addons|kernel|llm) "$1" ;;
-  *) die "usage: build-debs.sh addons|kernel|llm" ;;
+  addons|kernel|llm|cdsp) "$1" ;;
+  *) die "usage: build-debs.sh addons|kernel|llm|cdsp" ;;
 esac

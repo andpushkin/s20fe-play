@@ -2,7 +2,7 @@
 #
 #   make usb          start the Windows->WSL USB bridge (one UAC prompt; keep its window open)
 #   make build        docker image + kernel + UEFI + vbmeta + Ubuntu rootfs (no phone needed)
-#   make debs         the phone's packages (s20fe-addons, s20fe-kernel, s20fe-llm) -> work/out/debs
+#   make debs         the phone's packages (s20fe-addons, s20fe-kernel, s20fe-llm, s20fe-cdsp) -> work/out/debs
 #   make install-debs install them on the running phone over ssh (CI publishes them for apt)
 #   make info         check model / bootloader state over adb (Android, USB debugging on)
 #   make download     reboot Android into download mode
@@ -19,6 +19,8 @@
 #   make llm-convert MODEL=ornith-ai/Ornith-1.5-9B
 #                     convert a Hugging Face LLM for the GPU and install it on the phone
 #   make chat         chat with the LLM on the phone's GPU (ARGS="-m NAME", ARGS="'question'")
+#   make cdsp         build FastRPC for the compute DSP and cdsp-hello, install s20fe-cdsp
+#                     on the phone
 #   make serve        serve the LLM from the phone's GPU over the OpenAI API, for any chat app
 #                     (ARGS="-t -k KEY ...", see scripts/llm-serve.sh -h; ARGS=stop stops it)
 #
@@ -43,9 +45,10 @@ WORKDIRS    = mkdir -p work/out work/.home work/.adb
 
 OUT := work/out
 MNN_RT := work/mnn/phone/llm_demo
+CDSP_RT := work/cdsp/phone/usr/bin/cdsp-hello
 
 .PHONY: help all build image config usb usb-status info download flash flash-os images install net tether mnn llm-convert chat serve \
-        debs addons-deb kernel-deb llm-deb install-debs \
+        debs addons-deb kernel-deb llm-deb cdsp-deb cdsp install-debs \
         ssh wifi-ip deploy-kernel update kernel uefi vbmeta rootfs rootfs-base shell clean distclean
 .DEFAULT_GOAL := help
 
@@ -94,8 +97,8 @@ rootfs-base: $(OUT)/rootfs-base.tar.zst
 $(OUT)/rootfs-base.tar.zst: config.env scripts/build-rootfs.sh scripts/build-debs.sh scripts/chroot.sh $(shell find overlay keys packaging/addons -type f)
 	@$(WORKDIRS)
 	$(RUN_ROOT) ./scripts/build-rootfs.sh; rc=$$?; $(FIXOWN); exit $$rc
-$(OUT)/rootfs.tar.zst: $(OUT)/rootfs-base.tar.zst $(OUT)/Image $(MNN_RT) scripts/finish-rootfs.sh scripts/build-debs.sh scripts/chroot.sh \
-                       $(shell find packaging/kernel packaging/llm -type f) scripts/llm-chat.sh
+$(OUT)/rootfs.tar.zst: $(OUT)/rootfs-base.tar.zst $(OUT)/Image $(MNN_RT) $(CDSP_RT) scripts/finish-rootfs.sh scripts/build-debs.sh scripts/chroot.sh \
+                       $(shell find packaging/kernel packaging/llm packaging/cdsp -type f) scripts/llm-chat.sh
 	@$(WORKDIRS)
 	$(RUN_ROOT) ./scripts/finish-rootfs.sh; rc=$$?; $(FIXOWN); exit $$rc
 
@@ -136,7 +139,7 @@ ssh:
 
 # ---------- packages ----------
 # s20fe-addons is also built by the rootfs build, s20fe-kernel and s20fe-llm by finish-rootfs
-debs: addons-deb kernel-deb llm-deb
+debs: addons-deb kernel-deb llm-deb cdsp-deb
 addons-deb:
 	@$(WORKDIRS)
 	$(RUN_USER) ./scripts/build-debs.sh addons
@@ -146,8 +149,21 @@ kernel-deb: $(OUT)/Image
 llm-deb: $(MNN_RT)
 	@$(WORKDIRS)
 	$(RUN_USER) ./scripts/build-debs.sh llm
+cdsp-deb: $(CDSP_RT)
+	@$(WORKDIRS)
+	$(RUN_USER) ./scripts/build-debs.sh cdsp
 install-debs:
 	./scripts/install-debs.sh
+
+# ---------- compute DSP (FastRPC) ----------
+# qualcomm/fastrpc and cdsp-hello for the phone (for the s20fe-cdsp package)
+$(CDSP_RT): scripts/cdsp-build.sh $(wildcard tools/cdsp/*.c)
+	./scripts/cdsp-build.sh
+
+cdsp:
+	./scripts/cdsp-build.sh
+	$(MAKE) cdsp-deb
+	./scripts/install-debs.sh $(OUT)/debs/s20fe-cdsp_*.deb
 
 # ---------- LLM on the GPU (MNN) ----------
 # the phone runtime alone (for the s20fe-llm package)
