@@ -768,7 +768,8 @@ greedy, thinking off. While it runs it samples CPU load, the GPU clock, temperat
 memory and battery power. The results go to `~/llm-compare/<time>/`: `report.md`,
 `answers.md` (every answer side by side) and `results.json`.
 
-Qwen3-1.7B, on the charger:
+Qwen3-1.7B, on the charger (full results, with every answer:
+[`tools/llm-compare/results/qwen3-1.7b`](tools/llm-compare/results/qwen3-1.7b/answers.md)):
 
 | Qwen3-1.7B | DSP (cdsp-qwen) | GPU (MNN OpenCL) | CPU (MNN, 4 big cores) |
 |---|---|---|---|
