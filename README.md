@@ -718,6 +718,8 @@ cdsp-qwen ppl -m Qwen3-1.7B        # perplexity over a short text: a quick corre
 | Qwen3-0.6B | 0.30 GB | 46 tok/s | about 130 tok/s | 8.5 |
 | Qwen3-1.7B | 0.85 GB | 19–20 tok/s | about 45 tok/s | 7.3 |
 | Qwen3-4B | 2.00 GB | 8.5 tok/s | about 13 tok/s | 5.8 |
+| Qwen3.5-4B | 2.10 GB | 7.5 tok/s | about 13 tok/s | 4.0 |
+| Ornith-1.5-9B (Qwen3.5-9B, two DSP processes) | 4.46 GB | 3.8 tok/s | about 5 tok/s | 4.0 |
 
 For comparison: Qwen3.5-2B on the GPU (MNN) generates 12 tok/s.
 
@@ -798,6 +800,22 @@ Qwen3-1.7B, on the charger (full results, with every answer:
   runs on the CPU in one thread.
 - The two 4-bit conversions differ (cdsp-qwen's own vs MNN's HQQ), so the answers are not
   the same word for word (7 of 32 identical), but the quality is about equal.
+
+Ornith-1.5-9B, the biggest model that fits ([full results](tools/llm-compare/results/ornith-1.5-9b/answers.md)):
+
+| Ornith-1.5-9B | DSP (cdsp-qwen) | GPU (MNN OpenCL) | CPU (MNN, 4 big cores) |
+|---|---|---|---|
+| load time | 6.8 s | 45 s | 34 s |
+| quiz: right answers | 29 / 32 | 29 / 32 | 30 / 32 |
+| question about a long text (584 and 1670 tokens) | right, right | right, wrong | right, right |
+| prompt speed, short / 584 / 1670 tokens (tok/s) | 5.2 / 5.2 / 5.0 | 7.6 / 17 / 21 | 14 / 14 / 14 |
+| generation speed (tok/s) | 3.8 | 3.7 | 4.7 |
+| CPU: busy cores, average (of 8) | 0.7 | 0.7 | 3.7 |
+| lowest available memory | 510 MB | 0 (swapping) | 0 (swapping) |
+
+- On the DSP the 9B generates as fast as on the GPU, leaves the GPU and three quarters of the
+  CPU free, and needs less memory than MNN (the converted model is locked in RAM, 4.46 GB).
+- Reading prompts is the DSP's weak side here: about 5 tok/s, so a long prompt takes minutes.
 
 ## Home automation: Frigate with YOLO on the GPU
 

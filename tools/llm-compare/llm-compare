@@ -20,7 +20,8 @@ Measured on the side: load time, CPU load (busy cores), GPU clock, temperatures 
 GPU and DSP, free memory, and battery power when the phone runs on its battery.
 
 The results go to DIR (default ~/llm-compare/<time>): report.md (also printed), answers.md
-(every answer side by side) and results.json.
+(every answer side by side) and results.json, written after each engine; running again with
+the same DIR reuses the engines that finished.
 """
 import argparse
 import json
@@ -237,8 +238,8 @@ def mnn_model(model):
     d = os.path.join(MODELS, f"{model}-MNN")
     files = ["config.json", "llm.mnn", "llm.mnn.json", "llm.mnn.weight", "llm_config.json", "tokenizer.mtok"]
     have = lambda f: os.path.exists(os.path.join(d, f))
-    if all(have(f) for f in files[:-1]) and (have("tokenizer.mtok") or have("tokenizer.txt")):
-        return d                    # (a model converted on the PC has tokenizer.txt)
+    if all(have(f) for f in files[:-1] if f != "llm.mnn.json") and (have("tokenizer.mtok") or have("tokenizer.txt")):
+        return d                    # (a model converted on the PC has tokenizer.txt, and no llm.mnn.json)
     os.makedirs(d, exist_ok=True)
     for f in files + ["export_args.json", "LICENSE"]:
         if os.path.exists(os.path.join(d, f)):
@@ -429,7 +430,23 @@ def main():
     out = a.out or os.path.expanduser(time.strftime("~/llm-compare/%Y%m%d-%H%M%S"))
     os.makedirs(out, exist_ok=True)
     R = {}
+    prev = os.path.join(out, "results.json")    # an interrupted run: keep the engines it finished
+    if os.path.exists(prev):
+        d = json.load(open(prev))
+        if d.get("model") == a.model and d.get("items") == items:
+            R = {b: r for b, r in d["results"].items() if b in backends}
+            if R:
+                log(f"reusing the results of {', '.join(R)} from {prev}")
+
+    def save():
+        done = [b for b in backends if b in R]
+        open(os.path.join(out, "report.md"), "w").write(report(a.model, done, R, items) + "\n")
+        open(os.path.join(out, "answers.md"), "w").write(answers_md(done, R, items) + "\n")
+        json.dump(dict(model=a.model, items=items, results=R), open(prev, "w"), indent=1)
+
     for b in backends:
+        if b in R:
+            continue
         log(f"{b}: {len(items)} prompts")
         mon = Monitor()
         mon.start()
@@ -438,11 +455,10 @@ def main():
         R[b]["s"] = summarize(items, res)
         log(f"{b}: quiz {R[b]['s']['quiz_right']}/{R[b]['s']['quiz_total']}, "
             f"generation {R[b]['s']['decode_long']:.1f} tok/s")
+        save()                            # after every engine: a later failure keeps it
         time.sleep(5)                     # cool down a little between engines
+    save()
     rep = report(a.model, backends, R, items)
-    open(os.path.join(out, "report.md"), "w").write(rep + "\n")
-    open(os.path.join(out, "answers.md"), "w").write(answers_md(backends, R, items) + "\n")
-    json.dump(dict(model=a.model, items=items, results=R), open(os.path.join(out, "results.json"), "w"), indent=1)
     print(rep)
     print(f"\n(answers: {out}/answers.md)")
 
