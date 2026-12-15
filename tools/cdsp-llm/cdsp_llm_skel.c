@@ -31,6 +31,10 @@ typedef union { remote_buf buf; uint32_t h; uint64_t h64; } remote_arg;
 
 extern int qurt_hvx_lock(int mode);    /* resolved by the DSP loader (QuRT) */
 extern int qurt_hvx_unlock(void);
+extern int qurt_hvx_get_units(void);
+extern int qurt_sysenv_get_max_hw_threads(unsigned int *max);
+extern int qurt_thread_get_id(void);
+extern int qurt_thread_get_priority(int id);
 /* QuRT cache maintenance: the DSP caches are not coherent with the CPU's, so data shared
  * through the mailbox is invalidated before reading and flushed after writing. */
 extern int qurt_mem_cache_clean(uint32_t addr, uint32_t size, int op, int type);
@@ -140,6 +144,7 @@ static int serve(struct mbox *mb, uint32_t idle_ms)
 		const uint32_t s = mb->seq;
 		if (s == last) {
 			if (utimer() - t_last > idle) return 0;   /* the CPU starts us again when needed */
+			__asm__ volatile("pause(#64)");            /* give the hardware thread's cycles to the others */
 			continue;
 		}
 		const uint32_t cmd = mb->cmd;
@@ -196,6 +201,15 @@ static int invoke(uint32_t sc, remote_arg *pra)
 		r = serve((struct mbox *)(uintptr_t)in[0], in[1]);
 		qurt_hvx_unlock();
 		return r;
+	}
+	case 4: { /* info: out = {hardware threads, HVX units (qurt_hvx_get_units), this thread's priority, 0} */
+		if (NOUT(sc) != 1 || pra[0].buf.nLen < 16) return AEE_EBADPARM;
+		uint32_t *o = pra[0].buf.pv;
+		unsigned int ht = 0;
+		qurt_sysenv_get_max_hw_threads(&ht);
+		o[0] = ht; o[1] = (uint32_t)qurt_hvx_get_units();
+		o[2] = (uint32_t)qurt_thread_get_priority(qurt_thread_get_id()); o[3] = 0;
+		return 0;
 	}
 	}
 	return AEE_EUNSUPPORTED;

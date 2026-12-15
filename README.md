@@ -692,20 +692,25 @@ CPU only does the light work: norms, RoPE and attention, on one or two of its bi
 ```sh
 cdsp-qwen                          # download Qwen/Qwen3-1.7B from Hugging Face and convert it
 cdsp-qwen get Qwen/Qwen3-4B        # another one (--keep keeps the downloaded original)
+cdsp-qwen get Qwen/Qwen3.5-4B      # Qwen3.5 (and Ornith, its fine-tune) work too
 cdsp-qwen chat                     # chat (-m Qwen3-4B, -t think first, -g greedy, -n max tokens)
 cdsp-qwen chat 'Why is the sky blue?'
 cdsp-qwen list                     # converted models in ~/models/*-cdsp
 cdsp-qwen ppl -m Qwen3-1.7B        # perplexity over a short text: a quick correctness check
 ```
 
-- **Models:** Qwen3 and Qwen2.5 dense models (`Qwen3ForCausalLM`, `Qwen2ForCausalLM`).
-  Qwen3.5 (linear attention) and MoE models are not supported.
+- **Models:** dense Qwen3.5 (`Qwen3_5ForConditionalGeneration`, text only: the Gated
+  DeltaNet hybrid, also Ornith-1.5), Qwen3 and Qwen2.5 models (`Qwen3ForCausalLM`,
+  `Qwen2ForCausalLM`). MoE models are not supported. Qwen3.5's recurrent state cannot be
+  rewound, so the chat keeps one snapshot (after the prompt) instead of a cache to trim.
 - **Docker:** the script builds the image `s20fe-cdsp-qwen` on first use. It has Python and
   Hugging Face's `transformers`/`tokenizers` (no torch), so each model's own tokenizer and
   chat template are used. The DSP library, the DSP devices and `~/models` come from the
   host. Your user must be in the `docker` group.
 - **Converting:** the download goes to `~/models/.download` and is deleted after
-  converting. The weights become 4-bit (blocks of 64, a 16-bit scale per block, the best of
+  converting. When the weights do not fit on the disk (Ornith-1.5-9B is 19 GB), they are
+  read from Hugging Face with HTTP range requests as they convert, and never stored
+  (`--stream` forces this). The weights become 4-bit (blocks of 64, a 16-bit scale per block, the best of
   a few scales per block). Converting 1.7B takes about 3 minutes, 4B about 8.
 
 | Model | File | Generation | Prompt | Perplexity (`ppl`) |
@@ -739,8 +744,13 @@ For comparison: Qwen3.5-2B on the GPU (MNN) generates 12 tok/s.
 
 **Limits:**
 
-- The DSP is 32-bit, and the FastRPC address space holds about 3.5 GB, so 4B is the
-  largest Qwen that fits (8B does not).
+- The DSP is 32-bit: one FastRPC session maps at most about 3 GB. Models bigger than that
+  (9B: 4.3 GB converted) run in **two DSP processes**: `cdsp-qwen` forks a helper with
+  its own DSP session, and each process holds half of every matrix's rows. The mailboxes
+  and activations are one dma-buf mapped into both sessions. A second session inside one
+  process crashes this firmware's DSP, so it has to be a second process. The split costs
+  about 5 % (`CDSP_LLM_PROCS=2` forces it for a smaller model). An untied embedding
+  stays on the CPU: it is read one row per token, straight from the file.
 - A FastRPC program that is killed while a DSP call hangs leaves its mappings behind until
   the DSP restarts. If a model that loaded before now fails with "cannot map ... into the
   DSP", restart the DSP (no FastRPC program may be running):

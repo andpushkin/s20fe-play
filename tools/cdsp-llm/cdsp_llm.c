@@ -17,6 +17,12 @@
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <signal.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <linux/dma-heap.h>
 #include <arm_neon.h>
 #include "remote.h"
 #include "rpcmem.h"
@@ -25,6 +31,7 @@
 #define PAIR_BYTES (VEC_PER_PAIR * 128)
 #define MAX_M 32                 /* tokens per DSP call */
 #define CHUNK_MAX (512u << 20)   /* rpcmem buffers (one DSP mapping each) */
+#define PROC_BYTES (2750ull << 20) /* more weights than this for the DSP: two DSP processes */
 #define ACC_TO_FLOAT (65536.0 / (65535.0 * 8191.0))
 
 static int fail(char *err, int errlen, const char *fmt, ...);
@@ -60,11 +67,12 @@ static int dsp_open(char *err, int errlen)
 struct qmat {
 	uint32_t n, k, ntiles, nblk;
 	uint32_t va;           /* DSP address of the stream */
+	uint32_t split, va2;   /* tiles split.. are in the helper process, at its DSP address va2 */
 	const uint8_t *cpu;    /* the same stream, CPU address */
 	float *rs;             /* row scales, n */
 };
 
-struct stats { double dsp_wall, dsp_busy, cpu_mm; long calls; };
+struct stats { double dsp_wall, dsp_busy, cpu_mm; long calls; double lane_busy[8]; long lane_calls[8]; };
 
 /* activations of M tokens: xq int8[M][K], aux = x8 int32[M][nblk] then tau int32[M][nblk] */
 static void quant_act(int M, int K, const float *x, int8_t *xq, int32_t *aux, float *T)
@@ -142,38 +150,67 @@ _Static_assert(sizeof(struct mbox) == 256, "mailbox layout");
 enum { CMD_QUIT = 0, CMD_MATMUL = 1, CMD_PING = 2 };
 #define IDLE_MS 200
 
+/* Two DSP processes: one FastRPC session addresses about 3 GB of the DSP, so bigger models are
+ * split in two. A forked helper process holds the second half of every matrix's rows in its own
+ * DSP session (a second session inside one process crashes this firmware; two processes are
+ * fine). The mailboxes and activations are one dma-buf mapped into both DSP sessions; the CPU
+ * threads that keep each session's DSP threads running are woken through condition
+ * variables in memory shared by both processes. */
+struct ctl {
+	pthread_mutex_t mu[8]; pthread_cond_t cv[8];
+	volatile int quit[8], rpc_err[8];
+	volatile int child_state;      /* helper: 0 loading, 1 ready, -1 failed */
+	char child_err[256];
+	uint64_t child_shm_va;         /* the shared buffer in the helper's DSP session */
+	uint32_t va2[1024];            /* per tensor: the helper's DSP address of its part */
+};
+
+static struct ctl *ctl_new(void)
+{
+	struct ctl *k = mmap(0, sizeof *k, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+	if (k == MAP_FAILED) return 0;
+	pthread_mutexattr_t ma; pthread_condattr_t ca;
+	pthread_mutexattr_init(&ma); pthread_mutexattr_setpshared(&ma, PTHREAD_PROCESS_SHARED);
+	pthread_condattr_init(&ca); pthread_condattr_setpshared(&ca, PTHREAD_PROCESS_SHARED);
+	for (int i = 0; i < 8; i++) { pthread_mutex_init(&k->mu[i], &ma); pthread_cond_init(&k->cv[i], &ca); }
+	return k;
+}
+
 struct engine;
 struct lane {
 	struct engine *E;
-	struct mbox *mb; uint32_t mb_va;
-	pthread_t th; int started;
-	pthread_mutex_t mu; pthread_cond_t cv; int quit, rpc_err;
+	struct mbox *mb; uint32_t mb_va, base_va;   /* base_va: the shared buffer in this lane's DSP session */
+	pthread_t th; int idx, started, own;        /* own: its server thread runs in this process */
 };
 
 enum { MODE_CPU, MODE_RPC, MODE_POLL };
 struct engine {
-	int mode, nl;
+	int mode, nl, nla, nproc;                   /* lanes; the first nla run in this process */
 	struct lane lanes[8];
 	struct stats st;
-	void *shm; size_t shm_len; uint64_t shm_va;
+	struct ctl *ctl;
+	void *shm; size_t shm_len; uint64_t shm_va; int shm_fd;   /* shm_fd >= 0: our own dma-buf */
 	int8_t *xq; int32_t *aux, *y; float *T;
-	uint32_t xq_va, aux_va, y_va;
+	uint32_t xq_off, aux_off, y_off;
+	pid_t child;
 };
 
 static void *lane_server(void *arg)
 {
 	struct lane *ln = arg;
+	struct ctl *k = ln->E->ctl;
+	const int i = ln->idx;
 	for (;;) {
-		pthread_mutex_lock(&ln->mu);
-		while (!ln->quit && ln->mb->seq == ln->mb->done) pthread_cond_wait(&ln->cv, &ln->mu);
-		int q = ln->quit && ln->mb->seq == ln->mb->done;
-		pthread_mutex_unlock(&ln->mu);
+		pthread_mutex_lock(&k->mu[i]);
+		while (!k->quit[i] && ln->mb->seq == ln->mb->done) pthread_cond_wait(&k->cv[i], &k->mu[i]);
+		int q = k->quit[i] && ln->mb->seq == ln->mb->done;
+		pthread_mutex_unlock(&k->mu[i]);
 		if (q) break;
 		uint32_t in[2] = { ln->mb_va, IDLE_MS };
 		remote_arg ra[1] = { { .buf = { in, sizeof in } } };
 		int r = remote_handle64_invoke(dsp_h, REMOTE_SCALARS_MAKE(3, 1, 0), ra);
 		if (r) {                    /* unblock the waiter with the error */
-			ln->rpc_err = r;
+			k->rpc_err[i] = r;
 			ln->mb->ret = r;
 			__atomic_store_n(&ln->mb->done, ln->mb->seq, __ATOMIC_RELEASE);
 			usleep(1000);
@@ -187,10 +224,17 @@ static void lane_post(struct lane *ln, uint32_t cmd, const struct mm_args *a)
 	struct engine *E = ln->E;
 	ln->mb->cmd = cmd;
 	if (a) ln->mb->a = *a;
-	ln->mb->xq = E->xq_va; ln->mb->aux = E->aux_va;
-	ln->mb->y = a ? E->y_va + (uint32_t)((size_t)a->t0 * a->m * 128) : 0;
+	ln->mb->xq = ln->base_va + E->xq_off; ln->mb->aux = ln->base_va + E->aux_off;
+	ln->mb->y = a ? ln->base_va + E->y_off + (uint32_t)((size_t)a->t0 * a->m * 128) : 0;
 	__atomic_store_n(&ln->mb->seq, ln->mb->seq + 1, __ATOMIC_RELEASE);
-	pthread_mutex_lock(&ln->mu); pthread_cond_signal(&ln->cv); pthread_mutex_unlock(&ln->mu);
+	pthread_mutex_lock(&E->ctl->mu[ln->idx]); pthread_cond_signal(&E->ctl->cv[ln->idx]); pthread_mutex_unlock(&E->ctl->mu[ln->idx]);
+}
+
+static int child_gone(struct engine *E)
+{
+	if (E->child <= 0) return 1;
+	if (waitpid(E->child, 0, WNOHANG) == E->child) { E->child = 0; return 1; }
+	return 0;
 }
 
 static int lane_wait(struct lane *ln, double *busy)
@@ -205,57 +249,125 @@ static int lane_wait(struct lane *ln, double *busy)
 		__asm__ volatile("yield");
 		if (++spins % 4096 == 0) {
 			if (!t0) t0 = now();
-			else if (now() - t0 > 0.005) usleep(100);
+			else if (now() - t0 > 0.005) {
+				usleep(100);
+				if (!ln->own && spins % (4096 * 64) == 0 && child_gone(ln->E)) return -1;
+			}
 		}
 	}
 	if (busy) *busy = ln->mb->ticks / 19.2e6;
 	return ln->mb->ret;
 }
 
-/* shared memory: [mailboxes 4 KiB][xq][aux][y], all mapped into the DSP once */
-static int engine_init(struct engine *E, size_t kmax, size_t ymax, int lanes, char *err, int errlen)
+/* shared memory: [mailboxes 4 KiB][xq][aux][y], mapped into each DSP session once */
+static void engine_layout(struct engine *E, size_t kmax, size_t ymax)
 {
-	memset(E, 0, sizeof *E);
-	const char *e = getenv("CDSP_LLM_RPC");
-	E->mode = use_cpu ? MODE_CPU : (e && *e && *e != '0') ? MODE_RPC : MODE_POLL;
-	E->nl = E->mode == MODE_POLL ? (lanes < 1 ? 1 : lanes > 8 ? 8 : lanes) : 1;
 	size_t xq_len = (MAX_M * kmax + 4095) & ~4095ul, aux_len = (8 * MAX_M * (kmax / 64) + 4095) & ~4095ul;
 	size_t y_len = (4 * ymax + 4095) & ~4095ul;
 	E->shm_len = 4096 + xq_len + aux_len + y_len;
-	E->shm = use_cpu ? aligned_alloc(4096, E->shm_len) : rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)E->shm_len);
-	if (!E->shm) return fail(err, errlen, "cannot allocate the shared buffers");
-	memset(E->shm, 0, E->shm_len);
-	if (!use_cpu && remote_mmap64(rpcmem_to_fd(E->shm), 0, (uintptr_t)E->shm, E->shm_len, &E->shm_va))
+	E->xq_off = 4096; E->aux_off = 4096 + xq_len; E->y_off = E->aux_off + aux_len;
+}
+
+static int dmabuf_alloc(size_t len, int *fd, void **p)
+{
+	int h = open("/dev/dma_heap/system", O_RDWR | O_CLOEXEC);
+	if (h < 0) return -1;
+	struct dma_heap_allocation_data d = { .len = len, .fd_flags = O_RDWR | O_CLOEXEC };
+	int r = ioctl(h, DMA_HEAP_IOCTL_ALLOC, &d);
+	close(h);
+	if (r) return -1;
+	*p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_SHARED, d.fd, 0);
+	if (*p == MAP_FAILED) { close(d.fd); return -1; }
+	*fd = d.fd;
+	return 0;
+}
+
+static void lane_setup(struct engine *E, int i, uint64_t base, int own)
+{
+	struct lane *ln = &E->lanes[i];
+	ln->E = E; ln->idx = i; ln->own = own;
+	ln->mb = (struct mbox *)E->shm + i;
+	ln->base_va = (uint32_t)base; ln->mb_va = (uint32_t)base + i * 256;
+}
+
+/* E->shm_len, ctl, nproc (and with two processes nla, shm) are set already */
+static int engine_init(struct engine *E, int lanes, char *err, int errlen)
+{
+	const char *e = getenv("CDSP_LLM_RPC");
+	E->mode = use_cpu ? MODE_CPU : (e && *e && *e != '0') ? MODE_RPC : MODE_POLL;
+	if (!E->shm) {
+		E->shm = use_cpu ? aligned_alloc(4096, E->shm_len) : rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)E->shm_len);
+		if (!E->shm) return fail(err, errlen, "cannot allocate the shared buffers");
+		memset(E->shm, 0, E->shm_len);
+	}
+	if (!use_cpu && remote_mmap64(E->shm_fd >= 0 ? E->shm_fd : rpcmem_to_fd(E->shm), 0, (uintptr_t)E->shm, E->shm_len, &E->shm_va))
 		return fail(err, errlen, "cannot map the shared buffers into the DSP");
-	E->xq = (int8_t *)E->shm + 4096; E->aux = (int32_t *)((uint8_t *)E->xq + xq_len); E->y = (int32_t *)((uint8_t *)E->aux + aux_len);
-	E->xq_va = (uint32_t)E->shm_va + 4096; E->aux_va = E->xq_va + xq_len; E->y_va = E->aux_va + aux_len;
+	E->xq = (int8_t *)E->shm + E->xq_off; E->aux = (int32_t *)((uint8_t *)E->shm + E->aux_off);
+	E->y = (int32_t *)((uint8_t *)E->shm + E->y_off);
 	E->T = malloc(sizeof(float) * MAX_M);
 	if (E->mode != MODE_POLL) return 0;
-	for (int i = 0; i < E->nl; i++) {      /* one at a time: concurrent first calls are not reliable */
+	if (E->nproc != 2) E->nla = lanes < 1 ? 1 : lanes > 8 ? 8 : lanes;
+	for (int i = 0; i < E->nla; i++) {     /* one at a time: concurrent first calls are not reliable */
 		struct lane *ln = &E->lanes[i];
-		ln->E = E; ln->mb = (struct mbox *)E->shm + i; ln->mb_va = (uint32_t)E->shm_va + i * 256;
-		pthread_mutex_init(&ln->mu, 0); pthread_cond_init(&ln->cv, 0);
+		lane_setup(E, i, E->shm_va, 1);
 		pthread_create(&ln->th, 0, lane_server, ln); ln->started = 1;
+		E->nl = i + 1;
 		lane_post(ln, CMD_PING, 0);
-		if (lane_wait(ln, 0)) return fail(err, errlen, "the DSP does not answer (lane %d: 0x%x)", i, ln->rpc_err);
+		if (lane_wait(ln, 0)) return fail(err, errlen, "the DSP does not answer (lane %d: 0x%x)", i, E->ctl->rpc_err[i]);
+	}
+	return 0;
+}
+
+/* the helper's lanes nla..nla+nlb-1, once it has loaded its part */
+static int engine_attach_child(struct engine *E, int nlb, char *err, int errlen)
+{
+	struct ctl *k = E->ctl;
+	double t0 = now();
+	while (__atomic_load_n(&k->child_state, __ATOMIC_ACQUIRE) == 0) {
+		if (child_gone(E)) return fail(err, errlen, "the helper process ended");
+		if (now() - t0 > 900) return fail(err, errlen, "the helper process does not answer");
+		usleep(10000);
+	}
+	if (k->child_state < 0) return fail(err, errlen, "helper: %s", k->child_err);
+	for (int j = 0; j < nlb; j++) {
+		const int i = E->nla + j;
+		lane_setup(E, i, k->child_shm_va, 0);
+		E->lanes[i].started = 1;
+		E->nl = i + 1;
+		lane_post(&E->lanes[i], CMD_PING, 0);
+		if (lane_wait(&E->lanes[i], 0)) return fail(err, errlen, "the helper's DSP does not answer (lane %d: 0x%x)", i, k->rpc_err[i]);
 	}
 	return 0;
 }
 
 static void engine_free(struct engine *E)
 {
-	for (int i = 0; i < E->nl; i++) {
+	struct ctl *k = E->ctl;
+	for (int i = 0; i < E->nl && k; i++) {
 		struct lane *ln = &E->lanes[i];
 		if (!ln->started) continue;
-		pthread_mutex_lock(&ln->mu); ln->quit = 1; pthread_mutex_unlock(&ln->mu);
+		pthread_mutex_lock(&k->mu[i]); k->quit[i] = 1; pthread_mutex_unlock(&k->mu[i]);
 		lane_post(ln, CMD_QUIT, 0);
 		lane_wait(ln, 0);
-		pthread_join(ln->th, 0);
+		if (ln->own) pthread_join(ln->th, 0);
+	}
+	for (int i = 0; i < 8 && k; i++) {      /* helper lanes that were never attached */
+		pthread_mutex_lock(&k->mu[i]); k->quit[i] = 1; pthread_cond_broadcast(&k->cv[i]); pthread_mutex_unlock(&k->mu[i]);
+	}
+	if (E->child > 0) {
+		for (int t = 0; t < 500 && !child_gone(E); t++) usleep(10000);
+		if (E->child > 0) { kill(E->child, SIGKILL); waitpid(E->child, 0, 0); }
 	}
 	if (E->shm_va) remote_munmap64(E->shm_va, E->shm_len);
-	if (E->shm) { if (use_cpu) free(E->shm); else rpcmem_free(E->shm); }
+	if (E->shm) {
+		if (E->shm_fd >= 0) { munmap(E->shm, E->shm_len); close(E->shm_fd); }
+		else if (use_cpu) free(E->shm);
+		else rpcmem_free(E->shm);
+	}
 	free(E->T);
+	if (k) munmap(k, sizeof *k);
 	memset(E, 0, sizeof *E);
+	E->shm_fd = -1;
 }
 
 static int rpc_matmul(struct engine *E, const struct mm_args *a, double *busy)
@@ -289,22 +401,37 @@ static int qmat_mul(struct engine *E, const struct qmat *w, int M, const float *
 		r = rpc_matmul(E, &a, &busy);
 		E->st.calls++;
 	} else {
-		/* one token is limited by memory bandwidth: 2 lanes are best; batches by compute: all */
-		int nl = M <= 2 && E->nl > 2 ? 2 : E->nl;
-		while (nl > 1 && (int)w->ntiles < nl * 8) nl--;     /* small matrices: fewer lanes */
-		uint32_t per = (w->ntiles + nl - 1) / nl;
-		for (int i = 0; i < nl; i++) {
-			uint32_t a0 = i * per, a1 = a0 + per > w->ntiles ? w->ntiles : a0 + per;
-			struct mm_args a = { w->va, w->nblk, (uint32_t)M, a0, a1 > a0 ? a1 : a0, {0} };
-			lane_post(&E->lanes[i], CMD_MATMUL, &a);
+		struct mm_args jobs[8]; int lane[8], nj = 0;
+		const uint32_t tb = (w->nblk / 2) * PAIR_BYTES;
+		/* spread tiles t0..t1 (at DSP address wva for tile 0) over lanes l0..l0+n-1 */
+		#define SPREAD(l0, n, t0_, t1_, wva) do { \
+			uint32_t per_ = ((t1_) - (t0_) + (n) - 1) / (n); \
+			for (int i_ = 0; i_ < (n); i_++) { \
+				uint32_t a0_ = (t0_) + i_ * per_, a1_ = a0_ + per_ > (t1_) ? (t1_) : a0_ + per_; \
+				if (a0_ >= a1_) continue; \
+				jobs[nj] = (struct mm_args){ (wva), w->nblk, (uint32_t)M, a0_, a1_, {0} }; lane[nj++] = (l0) + i_; \
+			} } while (0)
+		if (w->split < w->ntiles && E->nl > E->nla) {
+			/* two DSP processes: each computes its own rows (the helper's address for tile 0 may wrap) */
+			/* one token: one lane each (memory bandwidth); batches: all */
+			SPREAD(0, M <= 2 ? 1 : E->nla, 0u, w->split, w->va);
+			SPREAD(E->nla, M <= 2 ? 1 : E->nl - E->nla, w->split, w->ntiles, w->va2 - w->split * tb);
+		} else {
+			/* one token is limited by memory bandwidth: 2 lanes are best; batches by compute: all */
+			int nl = M <= 2 && E->nla > 2 ? 2 : E->nla;
+			while (nl > 1 && (int)w->ntiles < nl * 8) nl--;     /* small matrices: fewer lanes */
+			SPREAD(0, nl, 0u, w->ntiles, w->va);
 		}
-		for (int i = 0; i < nl; i++) {
+		#undef SPREAD
+		for (int j = 0; j < nj; j++) lane_post(&E->lanes[lane[j]], CMD_MATMUL, &jobs[j]);
+		for (int j = 0; j < nj; j++) {
 			double b = 0;
-			int ri = lane_wait(&E->lanes[i], &b);
+			int ri = lane_wait(&E->lanes[lane[j]], &b);
 			if (ri) r = ri;
 			if (b > busy) busy = b;
+			E->st.lane_busy[lane[j]] += b; E->st.lane_calls[lane[j]]++;
 		}
-		E->st.calls += nl;
+		E->st.calls += nj;
 	}
 	double t1 = now();
 	E->st.dsp_wall += t1 - t0; E->st.dsp_busy += busy;
@@ -387,6 +514,7 @@ struct model {
 	struct qmat embed, lmhead;
 	float *final_norm;
 	struct chunk chunks[64]; int nchunks;
+	void *emap; size_t emap_len;              /* an untied embedding, read from the file (not on the DSP) */
 	__fp16 *kc, *vc;          /* [kv slot][kv_head][ctx][head_dim]: each head's positions are contiguous */
 	float *rope_cos, *rope_sin; /* [ctx][rot_dim / 2] */
 	float *x, *xn, *qkv, *att, *gu, *act, *tmp, *scores, *ab;
@@ -439,35 +567,177 @@ static struct qmat *qslot(struct model *m, const struct cl_tensor *t)
 	return 0;
 }
 
+/* the parts of the q4 streams this process holds */
+struct part { size_t size; uint64_t off; };
+
+/* read parts into DSP-shared chunks (up to CHUNK_MAX each) and map them into this process's DSP
+ * session: va[i] (and cpu[i], if given) for each part */
+static int load_parts(int fd, int nt, const struct part *pt, struct chunk *ch, int *nch, uint32_t *va,
+                      const uint8_t **cpu, char *err, int errlen)
+{
+	size_t need[64] = {0}, used = CHUNK_MAX + 1;
+	int ci = -1, *where = calloc(nt, sizeof *where), r = -1;
+	for (int i = 0; i < nt; i++) {
+		where[i] = -1;
+		if (!pt[i].size) continue;
+		size_t sz = (pt[i].size + 4095) & ~(size_t)4095;
+		if (used + sz > CHUNK_MAX) { if (++ci >= 64) { fail(err, errlen, "model too large"); goto out; } used = 0; }
+		where[i] = ci; need[ci] += sz; used += sz;
+	}
+	*nch = ci + 1;
+	for (int i = 0; i < *nch; i++) {
+		ch[i].len = need[i];
+		ch[i].p = use_cpu ? aligned_alloc(4096, ch[i].len) : rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)ch[i].len);
+		if (!ch[i].p) { fail(err, errlen, "cannot allocate %zu MB of DSP-shared memory", ch[i].len >> 20); goto out; }
+		need[i] = 0;   /* now: fill offset */
+	}
+	for (int i = 0; i < nt; i++) {
+		if (where[i] < 0) continue;
+		const size_t off = need[where[i]];
+		need[where[i]] += (pt[i].size + 4095) & ~(size_t)4095;
+		uint8_t *dst = (uint8_t *)ch[where[i]].p + off;
+		if (read_at(fd, dst, pt[i].size, pt[i].off)) { fail(err, errlen, "cannot read tensor %d", i); goto out; }
+		if (cpu) cpu[i] = dst;
+		va[i] = (uint32_t)off;   /* relative until mapped */
+	}
+	for (int i = 0; i < *nch && !use_cpu; i++) {
+		int rr = remote_mmap64(rpcmem_to_fd(ch[i].p), 0 /* FASTRPC_MAP_STATIC */, (uintptr_t)ch[i].p, ch[i].len, &ch[i].va);
+		if (rr) { ch[i].va = 0; fail(err, errlen, "cannot map %zu MB into the DSP (0x%x): the model is too large, or killed "
+		          "programs left mappings behind (restart the DSP, see README)", ch[i].len >> 20, rr); goto out; }
+	}
+	for (int i = 0; i < nt; i++)
+		if (where[i] >= 0) va[i] += (uint32_t)ch[where[i]].va;
+	r = 0;
+out:
+	free(where);
+	return r;
+}
+
+static void free_chunks(struct chunk *ch, int n)
+{
+	for (int i = 0; i < n; i++) {
+		if (ch[i].va) remote_munmap64(ch[i].va, ch[i].len);
+		if (ch[i].p) { if (use_cpu) free(ch[i].p); else rpcmem_free(ch[i].p); }
+		ch[i].va = 0; ch[i].p = 0;
+	}
+}
+
+/* the helper process (two DSP processes): its own DSP session, the second part of every split
+ * matrix, and nlb lanes; it never returns */
+static void helper_main(struct model *m, int fd, int nt, const struct part *pb, int nlb)
+{
+	struct engine *E = &m->E;
+	struct ctl *k = E->ctl;
+	char err[200] = "";
+	struct chunk ch[64] = {{0}}; int nch = 0;
+	uint32_t *va = calloc(nt, sizeof *va);
+	prctl(PR_SET_PDEATHSIG, SIGKILL);
+	if (getppid() == 1) _exit(1);
+	if (dsp_open(err, sizeof err)) goto bad;
+	if (remote_mmap64(E->shm_fd, 0, (uintptr_t)E->shm, E->shm_len, &E->shm_va)) { snprintf(err, sizeof err, "cannot map the shared buffers"); goto bad; }
+	k->child_shm_va = E->shm_va;
+	if (load_parts(fd, nt, pb, ch, &nch, va, 0, err, sizeof err)) goto bad;
+	for (int i = 0; i < nt; i++) k->va2[i] = va[i];
+	for (int j = 0; j < nlb; j++) {
+		struct lane *ln = &E->lanes[E->nla + j];
+		lane_setup(E, E->nla + j, E->shm_va, 1);
+		pthread_create(&ln->th, 0, lane_server, ln); ln->started = 1;
+	}
+	__atomic_store_n(&k->child_state, 1, __ATOMIC_RELEASE);
+	for (int j = 0; j < nlb; j++) pthread_join(E->lanes[E->nla + j].th, 0);
+	free_chunks(ch, nch);
+	remote_munmap64(E->shm_va, E->shm_len);
+	_exit(0);
+bad:
+	snprintf(k->child_err, sizeof k->child_err, "%s", err[0] ? err : "failed");
+	__atomic_store_n(&k->child_state, -1, __ATOMIC_RELEASE);
+	free_chunks(ch, nch);
+	_exit(1);
+}
+
+/* row widths and buffer sizes, from the configuration alone */
+static void model_dims(struct model *m, size_t *kmax_out, size_t *ymax_out)
+{
+	const struct cl_config *c = &m->c;
+	const int hd = c->head_dim, kvd = c->kv_heads * hd, qd = c->heads * hd, H = c->hidden;
+	const int lkd = c->lin_kh * c->lin_kd, lvd = c->lin_vh * c->lin_vd, cd = 2 * lkd + lvd;
+	m->rd = c->rot_dim > 0 && c->rot_dim <= hd ? c->rot_dim : hd;
+	m->fstride = qd + 2 * kvd + (c->attn_gate ? qd : 0);
+	m->lstride = cd + lvd;
+	size_t kmax = H > c->inter ? H : c->inter;
+	if ((size_t)qd > kmax) kmax = qd;
+	if ((size_t)lvd > kmax) kmax = lvd;
+	const size_t rowmax = m->fstride > m->lstride ? m->fstride : m->lstride;
+	size_t nmax = 2 * (size_t)c->inter;           /* widest product for MAX_M tokens (rounded to tiles) */
+	if (rowmax > nmax) nmax = rowmax;
+	if ((size_t)H > nmax) nmax = H;
+	size_t ymax = ((nmax + 31) & ~31ul) * MAX_M, yhead = ((size_t)c->vocab + 31) & ~31ul;   /* lm head: 1 token */
+	if (yhead > ymax) ymax = yhead;
+	*kmax_out = kmax; *ymax_out = ymax;
+}
+
 void *cl_load(const char *path, const struct cl_config *cfg, const struct cl_tensor *tens, int nt, char *err, int errlen)
 {
-	if (dsp_open(err, errlen)) return 0;
+	const char *ecpu = getenv("CDSP_LLM_CPU");
+	use_cpu = ecpu && *ecpu && *ecpu != '0';
 	int fd = open(path, O_RDONLY);
 	if (fd < 0) { fail(err, errlen, "%s: %s", path, strerror(errno)); return 0; }
 	struct model *m = calloc(1, sizeof *m);
 	m->c = *cfg;
 	struct cl_config *c = &m->c;
 	m->L = calloc(c->layers, sizeof *m->L);
-
-	/* q4 streams go into DSP-mapped buffers, packed into chunks of up to CHUNK_MAX */
-	size_t chunk_need[64] = {0}; int ci = -1; size_t used = CHUNK_MAX + 1;
-	int where[1024];
+	m->E.shm_fd = -1;
+	struct part *pa = calloc(nt, sizeof *pa), *pb = calloc(nt, sizeof *pb);
+	uint32_t *va = calloc(nt, sizeof *va);
+	const uint8_t **cpu = calloc(nt, sizeof *cpu);
+	int lanes = c->lanes < 1 ? 1 : c->lanes > 8 ? 8 : c->lanes, nlb = 0, nproc = 1;
 	if (nt > 1024) { fail(err, errlen, "too many tensors"); goto bad; }
+
+	/* which q4 streams the DSP needs (an untied embedding stays on the CPU: one row per token) */
+	size_t dsp_bytes = 0;
 	for (int i = 0; i < nt; i++) {
-		where[i] = -1;
-		if (tens[i].offset2 == 0) continue;   /* f32 tensor */
-		size_t sz = (tens[i].size + 4095) & ~(size_t)4095;
-		if (used + sz > CHUNK_MAX) { if (++ci >= 64) { fail(err, errlen, "model too large"); goto bad; } used = 0; }
-		where[i] = ci; chunk_need[ci] += sz; used += sz;
+		const struct cl_tensor *t = &tens[i];
+		if (!t->offset2) continue;
+		struct qmat *q = qslot(m, t);
+		if (!q || t->k % 128 || t->n <= 0) { fail(err, errlen, "bad q4 tensor %d (kind %d)", i, t->kind); goto bad; }
+		if ((uint64_t)((t->n + 31) / 32) * (t->k / 128) * PAIR_BYTES != t->size) { fail(err, errlen, "tensor %d: size mismatch", i); goto bad; }
+		if (!(t->kind == T_EMBED && !c->tied)) dsp_bytes += t->size;
 	}
-	m->nchunks = ci + 1;
-	for (int i = 0; i < m->nchunks; i++) {
-		struct chunk *ch = &m->chunks[i];
-		ch->len = chunk_need[i];
-		ch->p = use_cpu ? aligned_alloc(4096, ch->len) : rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)ch->len);
-		if (!ch->p) { fail(err, errlen, "cannot allocate %zu MB of DSP-shared memory", ch->len >> 20); goto bad; }
-		chunk_need[i] = 0;   /* now: fill offset */
+	const char *ep = getenv("CDSP_LLM_PROCS"), *er = getenv("CDSP_LLM_RPC");
+	nproc = ep && *ep ? atoi(ep) : dsp_bytes > PROC_BYTES ? 2 : 1;
+	if (nproc != 2 || use_cpu || (er && *er && *er != '0')) nproc = 1;
+	const char *es = getenv("CDSP_LLM_SPLIT");     /* percent of each matrix's rows in this process */
+	const int split_pct = es && atoi(es) > 0 && atoi(es) <= 100 ? atoi(es) : 50;
+	if (nproc == 2 && dsp_h) { fail(err, errlen, "two DSP processes need a program that has not used the DSP yet"); goto bad; }
+	/* split: the first half of each matrix's tiles here, the rest in the helper (a tied embedding,
+	 * which the CPU also reads row by row, stays here whole; the helper has a copy of its second half) */
+	for (int i = 0; i < nt; i++) {
+		const struct cl_tensor *t = &tens[i];
+		if (!t->offset2 || (t->kind == T_EMBED && !c->tied)) continue;
+		const uint32_t ntl = (t->n + 31) / 32, tb = (t->k / 128) * PAIR_BYTES;
+		uint32_t sp = nproc == 2 && ntl >= 2 ? (uint32_t)((uint64_t)ntl * split_pct / 100) : ntl;
+		if (sp < 1) sp = 1;
+		qslot(m, t)->split = sp;
+		pa[i] = (struct part){ (size_t)(t->kind == T_EMBED ? ntl : sp) * tb, t->offset };
+		pb[i] = (struct part){ (size_t)(ntl - sp) * tb, t->offset + (uint64_t)sp * tb };
 	}
+	size_t kmax, ymax;
+	model_dims(m, &kmax, &ymax);
+	engine_layout(&m->E, kmax, ymax);
+	m->E.nproc = nproc;
+	if (!(m->E.ctl = ctl_new())) { fail(err, errlen, "out of memory"); goto bad; }
+	if (nproc == 2) {
+		if (lanes < 2) lanes = 2;
+		m->E.nla = lanes / 2; nlb = lanes - m->E.nla;
+		if (dmabuf_alloc(m->E.shm_len, &m->E.shm_fd, &m->E.shm)) { fail(err, errlen, "cannot allocate the shared buffers"); goto bad; }
+		memset(m->E.shm, 0, m->E.shm_len);
+		pid_t pid = fork();
+		if (pid < 0) { fail(err, errlen, "fork: %s", strerror(errno)); goto bad; }
+		if (pid == 0) helper_main(m, fd, nt, pb, nlb);
+		m->E.child = pid;
+	}
+	if (dsp_open(err, errlen)) goto bad;
+	if (load_parts(fd, nt, pa, m->chunks, &m->nchunks, va, cpu, err, errlen)) goto bad;
 	for (int i = 0; i < nt; i++) {
 		const struct cl_tensor *t = &tens[i];
 		struct layer *ly = (t->layer >= 0 && t->layer < c->layers) ? &m->L[t->layer] : 0;
@@ -491,29 +761,24 @@ void *cl_load(const char *path, const struct cl_config *cfg, const struct cl_ten
 			continue;
 		}
 		struct qmat *q = qslot(m, t);
-		if (!q || t->k % 128 || t->n <= 0) { fail(err, errlen, "bad q4 tensor %d (kind %d)", i, t->kind); goto bad; }
-		struct chunk *ch = &m->chunks[where[i]];
-		size_t off = chunk_need[where[i]];
-		chunk_need[where[i]] += (t->size + 4095) & ~(size_t)4095;
 		q->n = t->n; q->k = t->k; q->ntiles = (t->n + 31) / 32; q->nblk = t->k / 64;
-		if ((uint64_t)q->ntiles * (q->nblk / 2) * PAIR_BYTES != t->size) { fail(err, errlen, "tensor %d: size mismatch", i); goto bad; }
-		q->cpu = (uint8_t *)ch->p + off;
-		if (read_at(fd, (void *)q->cpu, t->size, t->offset)) { fail(err, errlen, "cannot read tensor %d", i); goto bad; }
+		if (t->kind == T_EMBED && !c->tied) {        /* from the file: the page cache, not locked memory */
+			q->split = q->ntiles;
+			if (t->offset % 4096 == 0) {
+				m->emap = mmap(0, t->size, PROT_READ, MAP_SHARED, fd, t->offset);
+				if (m->emap == MAP_FAILED) m->emap = 0;
+				else { m->emap_len = t->size; madvise(m->emap, t->size, MADV_RANDOM); }
+			}
+			if (!m->emap) {
+				m->emap = malloc(t->size);
+				if (!m->emap || read_at(fd, m->emap, t->size, t->offset)) { fail(err, errlen, "cannot read the embedding"); goto bad; }
+			}
+			q->cpu = m->emap;
+		} else {
+			q->cpu = cpu[i]; q->va = va[i];
+		}
 		q->rs = malloc(sizeof(float) * t->n);
 		if (read_at(fd, q->rs, sizeof(float) * t->n, t->offset2)) { fail(err, errlen, "cannot read scales %d", i); goto bad; }
-		q->va = (uint32_t)off;   /* relative until mapped */
-	}
-	/* map each chunk into the DSP once */
-	for (int i = 0; i < m->nchunks && !use_cpu; i++) {
-		struct chunk *ch = &m->chunks[i];
-		int r = remote_mmap64(rpcmem_to_fd(ch->p), 0 /* FASTRPC_MAP_STATIC */, (uintptr_t)ch->p, ch->len, &ch->va);
-		if (r) { ch->va = 0; fail(err, errlen, "cannot map %zu MB into the DSP (0x%x): the model is too large, or killed "
-		         "programs left mappings behind (restart the DSP, see README)", ch->len >> 20, r); goto bad; }
-	}
-	for (int i = 0; i < nt; i++) {
-		if (where[i] < 0) continue;
-		struct qmat *q = qslot(m, &tens[i]);
-		q->va += (uint32_t)m->chunks[where[i]].va;
 	}
 	close(fd); fd = -1;
 	if (c->tied) m->lmhead = m->embed;
@@ -533,9 +798,6 @@ void *cl_load(const char *path, const struct cl_config *cfg, const struct cl_ten
 	if (!m->embed.cpu || !m->lmhead.cpu || !m->final_norm) { fail(err, errlen, "model is incomplete"); goto bad; }
 
 	/* KV cache (full-attention layers), DeltaNet state, RoPE tables, scratch */
-	m->rd = c->rot_dim > 0 && c->rot_dim <= hd ? c->rot_dim : hd;
-	m->fstride = qd + 2 * kvd + (c->attn_gate ? qd : 0);
-	m->lstride = cd + lvd;
 	m->kc = calloc((size_t)(m->nkv ? m->nkv : 1) * c->ctx * kvd, sizeof(__fp16));
 	m->vc = calloc((size_t)(m->nkv ? m->nkv : 1) * c->ctx * kvd, sizeof(__fp16));
 	m->rope_cos = malloc(sizeof(float) * c->ctx * m->rd / 2);
@@ -559,9 +821,6 @@ void *cl_load(const char *path, const struct cl_config *cfg, const struct cl_ten
 				m->L[l].cst = m->L[l].S + (size_t)c->lin_vh * c->lin_kd * c->lin_vd;
 			}
 	}
-	size_t kmax = H > c->inter ? H : c->inter;
-	if ((size_t)qd > kmax) kmax = qd;
-	if ((size_t)lvd > kmax) kmax = lvd;
 	const size_t rowmax = m->fstride > m->lstride ? m->fstride : m->lstride;
 	m->x = malloc(sizeof(float) * MAX_M * H);
 	m->xn = malloc(sizeof(float) * MAX_M * kmax);
@@ -572,15 +831,20 @@ void *cl_load(const char *path, const struct cl_config *cfg, const struct cl_ten
 	m->tmp = malloc(sizeof(float) * MAX_M * H);
 	m->ab = malloc(sizeof(float) * MAX_M * (2 * c->lin_vh + 1));
 	m->scores = malloc(sizeof(float) * (c->threads > 0 ? c->threads : 1) * 4 * c->ctx);
-	size_t nmax = 2 * (size_t)c->inter;           /* widest product for MAX_M tokens (rounded to tiles) */
-	if (rowmax > nmax) nmax = rowmax;
-	if ((size_t)H > nmax) nmax = H;
-	size_t ymax = ((nmax + 31) & ~31ul) * MAX_M, yhead = ((size_t)c->vocab + 31) & ~31ul;   /* lm head: 1 token */
-	if (yhead > ymax) ymax = yhead;
-	if (engine_init(&m->E, kmax, ymax, c->lanes, err, errlen)) goto bad;
+	if (engine_init(&m->E, lanes, err, errlen)) goto bad;
+	if (nproc == 2) {
+		if (engine_attach_child(&m->E, nlb, err, errlen)) goto bad;
+		for (int i = 0; i < nt; i++) {
+			struct qmat *q = tens[i].offset2 ? qslot(m, &tens[i]) : 0;
+			if (q && q->split < q->ntiles) q->va2 = m->E.ctl->va2[i];
+		}
+		if (c->tied) m->lmhead = m->embed;
+	}
+	free(pa); free(pb); free(va); free(cpu);
 	return m;
 bad:
 	if (fd >= 0) close(fd);
+	free(pa); free(pb); free(va); free(cpu);
 	cl_free(m);
 	return 0;
 }
@@ -589,11 +853,14 @@ void cl_free(void *mp)
 {
 	struct model *m = mp;
 	if (!m) return;
+	const char *ev = getenv("CDSP_LLM_STATS");
+	if (ev && *ev && *ev != '0')
+		for (int i = 0; i < m->E.nl; i++)
+			fprintf(stderr, "lane %d (%s): %ld calls, DSP busy %.1f ms\n", i, i < m->E.nla ? "main" : "helper",
+			        m->E.st.lane_calls[i], m->E.st.lane_busy[i] * 1e3);
 	engine_free(&m->E);
-	for (int i = 0; i < m->nchunks; i++) {
-		if (m->chunks[i].va) remote_munmap64(m->chunks[i].va, m->chunks[i].len);
-		if (m->chunks[i].p) { if (use_cpu) free(m->chunks[i].p); else rpcmem_free(m->chunks[i].p); }
-	}
+	free_chunks(m->chunks, m->nchunks);
+	if (m->emap) { if (m->emap_len) munmap(m->emap, m->emap_len); else free(m->emap); }
 	if (m->L)
 		for (int l = 0; l < m->c.layers; l++) {
 			struct layer *ly = &m->L[l];
@@ -916,7 +1183,7 @@ int cl_uses_cpu(void) { return use_cpu; }
 int main(int argc, char **argv)
 {
 	int N = argc > 1 ? atoi(argv[1]) : 6144, K = argc > 2 ? atoi(argv[2]) : 2048, M = argc > 3 ? atoi(argv[3]) : 1;
-	int lanes = argc > 4 ? atoi(argv[4]) : 1, reps = 20;
+	int lanes = argc > 4 ? atoi(argv[4]) : 1, reps = argc > 5 ? atoi(argv[5]) : 20;
 	char err[256];
 	if (dsp_open(err, sizeof err)) { fprintf(stderr, "%s\n", err); return 1; }
 	struct qmat w = { N, K, (N + 31) / 32, K / 64, 0, 0, 0 };
@@ -965,7 +1232,10 @@ int main(int argc, char **argv)
 	if (!use_cpu && remote_mmap64(rpcmem_to_fd(buf), 0, (uintptr_t)buf, sz, &va)) { fprintf(stderr, "mmap failed\n"); return 1; }
 	w.va = va;
 	static struct engine E;
-	if (M > MAX_M || engine_init(&E, K, (size_t)M * w.ntiles * 32, lanes, err, sizeof err)) { fprintf(stderr, "engine: %s\n", err); return 1; }
+	w.split = w.ntiles;
+	E.shm_fd = -1;
+	if (M <= MAX_M) { engine_layout(&E, K, (size_t)M * w.ntiles * 32); E.ctl = ctl_new(); }
+	if (M > MAX_M || !E.ctl || engine_init(&E, lanes, err, sizeof err)) { fprintf(stderr, "engine: %s\n", err); return 1; }
 	int r = qmat_mul(&E, &w, M, X, Y, N);
 	if (r) { fprintf(stderr, "matmul failed: 0x%x\n", r); return 1; }
 	/* exact check against the CPU integer path */
