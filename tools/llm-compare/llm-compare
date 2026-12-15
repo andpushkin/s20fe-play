@@ -236,8 +236,9 @@ def run_cdsp(model, items, quick):
 def mnn_model(model):
     d = os.path.join(MODELS, f"{model}-MNN")
     files = ["config.json", "llm.mnn", "llm.mnn.json", "llm.mnn.weight", "llm_config.json", "tokenizer.mtok"]
-    if all(os.path.exists(os.path.join(d, f)) for f in files):
-        return d
+    have = lambda f: os.path.exists(os.path.join(d, f))
+    if all(have(f) for f in files[:-1]) and (have("tokenizer.mtok") or have("tokenizer.txt")):
+        return d                    # (a model converted on the PC has tokenizer.txt)
     os.makedirs(d, exist_ok=True)
     for f in files + ["export_args.json", "LICENSE"]:
         if os.path.exists(os.path.join(d, f)):

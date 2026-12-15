@@ -348,10 +348,20 @@ struct cl_config {
 	int32_t hidden, layers, heads, kv_heads, head_dim, inter, vocab, ctx;
 	int32_t qk_norm, qkv_bias, tied, lanes, threads, pad;
 	float eps, theta;
+	/* hybrid models (Qwen3.5): 0 in the others */
+	int32_t rot_dim;          /* RoPE on the first rot_dim of each head (0: all) */
+	int32_t attn_gate;        /* full attention: q_proj also gives a sigmoid gate for the output */
+	int32_t lin_kh, lin_vh, lin_kd, lin_vd, conv_k, pad2;   /* Gated DeltaNet layers */
 };
 
 enum { T_EMBED, T_LMHEAD, T_FINAL_NORM, T_ATTN_NORM, T_FFN_NORM, T_QKV, T_QKV_BIAS, T_Q_NORM, T_K_NORM,
-       T_O, T_GU, T_DOWN, T_COUNT };
+       T_O, T_GU, T_DOWN,
+       T_LIN_IN,     /* q4: in_proj_qkv then in_proj_z */
+       T_LIN_AB,     /* f32 [2 * lin_vh][hidden]: in_proj_b then in_proj_a */
+       T_CONV,       /* f32 [conv_dim][conv_k] */
+       T_LIN_PAR,    /* f32 [lin_vh]: -exp(A_log), then [lin_vh]: dt_bias */
+       T_LIN_NORM,   /* f32 [lin_vd]: the gated RMSNorm (plain weight) */
+       T_COUNT };
 
 struct cl_tensor {
 	int32_t kind, layer;
@@ -363,6 +373,10 @@ struct cl_tensor {
 struct layer {
 	float *attn_norm, *ffn_norm, *qkv_bias, *q_norm, *k_norm;
 	struct qmat qkv, o, gu, down;
+	int kv;                                   /* full attention: its slot in the KV cache */
+	struct qmat lin;                          /* Gated DeltaNet */
+	float *lin_ab, *conv_w, *lin_par, *lin_norm;
+	float *S, *cst;                           /* its state: [vh][kd][vd] and [conv_k - 1][conv_dim] */
 };
 
 struct chunk { void *p; size_t len; uint64_t va; };
@@ -373,9 +387,12 @@ struct model {
 	struct qmat embed, lmhead;
 	float *final_norm;
 	struct chunk chunks[64]; int nchunks;
-	__fp16 *kc, *vc;          /* [layer][kv_head][ctx][head_dim]: each head's positions are contiguous */
-	float *rope_cos, *rope_sin; /* [ctx][head_dim / 2] */
-	float *x, *xn, *qkv, *att, *gu, *act, *tmp, *scores;
+	__fp16 *kc, *vc;          /* [kv slot][kv_head][ctx][head_dim]: each head's positions are contiguous */
+	float *rope_cos, *rope_sin; /* [ctx][rot_dim / 2] */
+	float *x, *xn, *qkv, *att, *gu, *act, *tmp, *scores, *ab;
+	int nkv, nlin, rd, fstride, lstride;      /* KV slots, DeltaNet layers, RoPE dims, row widths */
+	float *state, *snap; size_t state_len;    /* every DeltaNet state, and one saved copy */
+	int state_pos, snap_pos;                  /* the position the state (copy) belongs to; -1: none */
 	struct engine E;
 	double t_attn, t_other, t_prep;
 };
@@ -405,6 +422,22 @@ static float *load_f32(int fd, const struct cl_tensor *t)
 }
 
 void cl_free(void *mp);
+
+static struct qmat *qslot(struct model *m, const struct cl_tensor *t)
+{
+	struct layer *ly = (t->layer >= 0 && t->layer < m->c.layers) ? &m->L[t->layer] : 0;
+	if (t->kind == T_EMBED) return &m->embed;
+	if (t->kind == T_LMHEAD) return &m->lmhead;
+	if (!ly) return 0;
+	switch (t->kind) {
+	case T_QKV: return &ly->qkv;
+	case T_O: return &ly->o;
+	case T_GU: return &ly->gu;
+	case T_DOWN: return &ly->down;
+	case T_LIN_IN: return &ly->lin;
+	}
+	return 0;
+}
 
 void *cl_load(const char *path, const struct cl_config *cfg, const struct cl_tensor *tens, int nt, char *err, int errlen)
 {
@@ -441,6 +474,7 @@ void *cl_load(const char *path, const struct cl_config *cfg, const struct cl_ten
 		if (t->offset2 == 0) {
 			float *p = load_f32(fd, t);
 			if (!p) { fail(err, errlen, "cannot read tensor %d", i); goto bad; }
+			if (!ly && t->kind != T_FINAL_NORM) { free(p); continue; }
 			switch (t->kind) {
 			case T_FINAL_NORM: m->final_norm = p; break;
 			case T_ATTN_NORM: ly->attn_norm = p; break;
@@ -448,13 +482,15 @@ void *cl_load(const char *path, const struct cl_config *cfg, const struct cl_ten
 			case T_QKV_BIAS: ly->qkv_bias = p; break;
 			case T_Q_NORM: ly->q_norm = p; break;
 			case T_K_NORM: ly->k_norm = p; break;
+			case T_LIN_AB: ly->lin_ab = p; break;
+			case T_CONV: ly->conv_w = p; break;
+			case T_LIN_PAR: ly->lin_par = p; break;
+			case T_LIN_NORM: ly->lin_norm = p; break;
 			default: free(p);
 			}
 			continue;
 		}
-		struct qmat *q = t->kind == T_EMBED ? &m->embed : t->kind == T_LMHEAD ? &m->lmhead :
-		                 t->kind == T_QKV ? &ly->qkv : t->kind == T_O ? &ly->o :
-		                 t->kind == T_GU ? &ly->gu : t->kind == T_DOWN ? &ly->down : 0;
+		struct qmat *q = qslot(m, t);
 		if (!q || t->k % 128 || t->n <= 0) { fail(err, errlen, "bad q4 tensor %d (kind %d)", i, t->kind); goto bad; }
 		struct chunk *ch = &m->chunks[where[i]];
 		size_t off = chunk_need[where[i]];
@@ -476,43 +512,68 @@ void *cl_load(const char *path, const struct cl_config *cfg, const struct cl_ten
 	}
 	for (int i = 0; i < nt; i++) {
 		if (where[i] < 0) continue;
-		const struct cl_tensor *t = &tens[i];
-		struct layer *ly = (t->layer >= 0 && t->layer < c->layers) ? &m->L[t->layer] : 0;
-		struct qmat *q = t->kind == T_EMBED ? &m->embed : t->kind == T_LMHEAD ? &m->lmhead :
-		                 t->kind == T_QKV ? &ly->qkv : t->kind == T_O ? &ly->o :
-		                 t->kind == T_GU ? &ly->gu : &ly->down;
+		struct qmat *q = qslot(m, &tens[i]);
 		q->va += (uint32_t)m->chunks[where[i]].va;
 	}
 	close(fd); fd = -1;
 	if (c->tied) m->lmhead = m->embed;
-	for (int l = 0; l < c->layers; l++)
-		if (!m->L[l].attn_norm || !m->L[l].ffn_norm || !m->L[l].qkv.cpu || !m->L[l].o.cpu || !m->L[l].gu.cpu || !m->L[l].down.cpu ||
-		    (c->qk_norm && (!m->L[l].q_norm || !m->L[l].k_norm))) { fail(err, errlen, "layer %d is incomplete", l); goto bad; }
+	const int hd = c->head_dim, kvd = c->kv_heads * hd, qd = c->heads * hd, H = c->hidden;
+	const int lkd = c->lin_kh * c->lin_kd, lvd = c->lin_vh * c->lin_vd, cd = 2 * lkd + lvd;
+	for (int l = 0; l < c->layers; l++) {
+		struct layer *ly = &m->L[l];
+		int full = ly->qkv.cpu && (!c->qk_norm || (ly->q_norm && ly->k_norm));
+		int lin = ly->lin.cpu && ly->lin_ab && ly->conv_w && ly->lin_par && ly->lin_norm && c->lin_vh > 0 && c->conv_k > 1 &&
+		          c->lin_kh > 0 && c->lin_vh % c->lin_kh == 0 && c->lin_vd % 4 == 0 && c->lin_vd <= 256 && H % 4 == 0;
+		if (!ly->attn_norm || !ly->ffn_norm || !ly->o.cpu || !ly->gu.cpu || !ly->down.cpu || full == lin) {
+			fail(err, errlen, "layer %d is incomplete", l); goto bad;
+		}
+		if (full) ly->kv = m->nkv++;
+		else m->nlin++;
+	}
 	if (!m->embed.cpu || !m->lmhead.cpu || !m->final_norm) { fail(err, errlen, "model is incomplete"); goto bad; }
 
-	/* KV cache, RoPE tables, scratch */
-	const int hd = c->head_dim, kvd = c->kv_heads * hd, qd = c->heads * hd, H = c->hidden;
-	m->kc = calloc((size_t)c->layers * c->ctx * kvd, sizeof(__fp16));
-	m->vc = calloc((size_t)c->layers * c->ctx * kvd, sizeof(__fp16));
-	m->rope_cos = malloc(sizeof(float) * c->ctx * hd / 2);
-	m->rope_sin = malloc(sizeof(float) * c->ctx * hd / 2);
+	/* KV cache (full-attention layers), DeltaNet state, RoPE tables, scratch */
+	m->rd = c->rot_dim > 0 && c->rot_dim <= hd ? c->rot_dim : hd;
+	m->fstride = qd + 2 * kvd + (c->attn_gate ? qd : 0);
+	m->lstride = cd + lvd;
+	m->kc = calloc((size_t)(m->nkv ? m->nkv : 1) * c->ctx * kvd, sizeof(__fp16));
+	m->vc = calloc((size_t)(m->nkv ? m->nkv : 1) * c->ctx * kvd, sizeof(__fp16));
+	m->rope_cos = malloc(sizeof(float) * c->ctx * m->rd / 2);
+	m->rope_sin = malloc(sizeof(float) * c->ctx * m->rd / 2);
 	if (!m->kc || !m->vc || !m->rope_cos || !m->rope_sin) { fail(err, errlen, "out of memory for a context of %d", c->ctx); goto bad; }
 	for (int p = 0; p < c->ctx; p++)
-		for (int i = 0; i < hd / 2; i++) {
-			double a = p * pow(c->theta, -2.0 * i / hd);
-			m->rope_cos[p * hd / 2 + i] = cos(a); m->rope_sin[p * hd / 2 + i] = sin(a);
+		for (int i = 0; i < m->rd / 2; i++) {
+			double a = p * pow(c->theta, -2.0 * i / m->rd);
+			m->rope_cos[p * m->rd / 2 + i] = cos(a); m->rope_sin[p * m->rd / 2 + i] = sin(a);
 		}
+	m->state_pos = 0; m->snap_pos = -1;
+	if (m->nlin) {
+		const size_t per = (size_t)c->lin_vh * c->lin_kd * c->lin_vd + (size_t)(c->conv_k - 1) * cd;
+		m->state_len = per * m->nlin;
+		m->state = calloc(m->state_len, sizeof(float));
+		m->snap = malloc(m->state_len * sizeof(float));
+		if (!m->state || !m->snap) { fail(err, errlen, "out of memory for the DeltaNet state"); goto bad; }
+		for (int l = 0, i = 0; l < c->layers; l++)
+			if (m->L[l].lin.cpu) {
+				m->L[l].S = m->state + per * i++;
+				m->L[l].cst = m->L[l].S + (size_t)c->lin_vh * c->lin_kd * c->lin_vd;
+			}
+	}
 	size_t kmax = H > c->inter ? H : c->inter;
+	if ((size_t)qd > kmax) kmax = qd;
+	if ((size_t)lvd > kmax) kmax = lvd;
+	const size_t rowmax = m->fstride > m->lstride ? m->fstride : m->lstride;
 	m->x = malloc(sizeof(float) * MAX_M * H);
 	m->xn = malloc(sizeof(float) * MAX_M * kmax);
-	m->qkv = malloc(sizeof(float) * MAX_M * (qd + 2 * kvd));
-	m->att = malloc(sizeof(float) * MAX_M * qd);
+	m->qkv = malloc(sizeof(float) * MAX_M * rowmax);
+	m->att = malloc(sizeof(float) * MAX_M * (qd > lvd ? qd : lvd));
 	m->gu = malloc(sizeof(float) * MAX_M * 2 * c->inter);
 	m->act = malloc(sizeof(float) * MAX_M * c->inter);
 	m->tmp = malloc(sizeof(float) * MAX_M * H);
+	m->ab = malloc(sizeof(float) * MAX_M * (2 * c->lin_vh + 1));
 	m->scores = malloc(sizeof(float) * (c->threads > 0 ? c->threads : 1) * 4 * c->ctx);
 	size_t nmax = 2 * (size_t)c->inter;           /* widest product for MAX_M tokens (rounded to tiles) */
-	if ((size_t)qd + 2 * kvd > nmax) nmax = qd + 2 * kvd;
+	if (rowmax > nmax) nmax = rowmax;
 	if ((size_t)H > nmax) nmax = H;
 	size_t ymax = ((nmax + 31) & ~31ul) * MAX_M, yhead = ((size_t)c->vocab + 31) & ~31ul;   /* lm head: 1 token */
 	if (yhead > ymax) ymax = yhead;
@@ -533,6 +594,15 @@ void cl_free(void *mp)
 		if (m->chunks[i].va) remote_munmap64(m->chunks[i].va, m->chunks[i].len);
 		if (m->chunks[i].p) { if (use_cpu) free(m->chunks[i].p); else rpcmem_free(m->chunks[i].p); }
 	}
+	if (m->L)
+		for (int l = 0; l < m->c.layers; l++) {
+			struct layer *ly = &m->L[l];
+			free(ly->attn_norm); free(ly->ffn_norm); free(ly->qkv_bias); free(ly->q_norm); free(ly->k_norm);
+			free(ly->lin_ab); free(ly->conv_w); free(ly->lin_par); free(ly->lin_norm);
+			free(ly->o.rs); free(ly->qkv.rs); free(ly->gu.rs); free(ly->down.rs); free(ly->lin.rs);
+		}
+	free(m->final_norm); free(m->embed.rs); if (!m->c.tied) free(m->lmhead.rs);
+	free(m->state); free(m->snap); free(m->ab);
 	free(m->L); free(m->kc); free(m->vc); free(m->rope_cos); free(m->rope_sin);
 	free(m->x); free(m->xn); free(m->qkv); free(m->att); free(m->gu); free(m->act); free(m->tmp); free(m->scores);
 	free(m);
@@ -546,9 +616,10 @@ static void rmsnorm(float *o, const float *x, const float *w, int n, float eps)
 	for (int i = 0; i < n; i++) o[i] = x[i] * s * w[i];
 }
 
-static void rope(float *v, const float *cs, const float *sn, int hd)
+/* rotate the first rd values of a head: pairs (i, i + rd/2) */
+static void rope(float *v, const float *cs, const float *sn, int rd)
 {
-	const int h = hd / 2;
+	const int h = rd / 2;
 	for (int i = 0; i < h; i++) {
 		float a = v[i], b = v[i + h];
 		v[i] = a * cs[i] - b * sn[i];
@@ -586,11 +657,12 @@ static void *attend(void *arg)
 	struct model *m = j->m; const struct cl_config *c = &m->c;
 	const int hd = c->head_dim, kvd = c->kv_heads * hd, qd = c->heads * hd, grp = c->heads / c->kv_heads;
 	const float scale = 1.0f / sqrtf(hd);
-	const __fp16 *kc = m->kc + (size_t)j->l * c->ctx * kvd, *vc = m->vc + (size_t)j->l * c->ctx * kvd;
+	const size_t slot = (size_t)m->L[j->l].kv * c->ctx * kvd;
+	const __fp16 *kc = m->kc + slot, *vc = m->vc + slot;
 	for (int t = 0; t < j->n; t++) {
 		const int len = j->pos + t + 1;
 		for (int h = j->h0; h < j->h1; h++) {
-			const float *q = m->qkv + (size_t)t * (qd + 2 * kvd) + h * hd;
+			const float *q = m->qkv + (size_t)t * m->fstride + h * hd;
 			const int kh = h / grp;
 			float mx = -INFINITY;
 			for (int p = 0; p < len; p++) {
@@ -608,18 +680,139 @@ static void *attend(void *arg)
 	return 0;
 }
 
+/* ---------------- Gated DeltaNet (Qwen3.5 linear attention) ----------------
+ * Per value head, a state S[kd][vd]; per token, with q and k L2-normalized (q also / sqrt(kd)):
+ *   S = decay * S;  delta = beta * (v - S^T k);  S += k delta^T;  o = S^T q
+ * computed as one read pass (S^T k, S^T q of the old state) and one update pass:
+ *   o = decay * S^T q + delta * (k . q) */
+static void delta_head(float *S, const float *q, const float *k, const float *v, float decay, float beta,
+                       float *o, int kd, int vd)
+{
+	float sk[256], sq[256], delta[256];
+	for (int i = 0; i < vd; i++) sk[i] = sq[i] = 0;
+	for (int a = 0; a < kd; a++) {
+		const float *row = S + (size_t)a * vd;
+		const float32x4_t ka = vdupq_n_f32(k[a]), qa = vdupq_n_f32(q[a]);
+		for (int i = 0; i < vd; i += 4) {
+			float32x4_t r = vld1q_f32(row + i);
+			vst1q_f32(sk + i, vfmaq_f32(vld1q_f32(sk + i), r, ka));
+			vst1q_f32(sq + i, vfmaq_f32(vld1q_f32(sq + i), r, qa));
+		}
+	}
+	float kq = 0;
+	for (int a = 0; a < kd; a++) kq += k[a] * q[a];
+	for (int i = 0; i < vd; i++) {
+		delta[i] = beta * (v[i] - decay * sk[i]);
+		o[i] = decay * sq[i] + delta[i] * kq;
+	}
+	const float32x4_t dv = vdupq_n_f32(decay);
+	for (int a = 0; a < kd; a++) {
+		float *row = S + (size_t)a * vd;
+		const float32x4_t ka = vdupq_n_f32(k[a]);
+		for (int i = 0; i < vd; i += 4)
+			vst1q_f32(row + i, vfmaq_f32(vmulq_f32(vld1q_f32(row + i), dv), vld1q_f32(delta + i), ka));
+	}
+}
+
+struct lin_job { struct model *m; struct layer *ly; int n, h0, h1; };
+
+/* the recurrence for heads h0..h1-1 over all n tokens (the heads are independent) */
+static void *lin_heads(void *arg)
+{
+	struct lin_job *j = arg;
+	struct model *m = j->m; const struct cl_config *c = &m->c;
+	const int kd = c->lin_kd, vd = c->lin_vd, lkd = c->lin_kh * kd, rep = c->lin_vh / c->lin_kh;
+	for (int t = 0; t < j->n; t++) {
+		const float *row = m->qkv + (size_t)t * m->lstride, *ab = m->ab + (size_t)t * 2 * c->lin_vh;
+		for (int h = j->h0; h < j->h1; h++) {
+			const int kh = h / rep;
+			const float b = ab[h], a = ab[c->lin_vh + h] + j->ly->lin_par[c->lin_vh + h];
+			const float sp = a > 20 ? a : log1pf(expf(a));                 /* softplus */
+			const float decay = expf(j->ly->lin_par[h] * sp), beta = 1.0f / (1.0f + expf(-b));
+			delta_head(j->ly->S + (size_t)h * kd * vd, row + kh * kd, row + lkd + kh * kd, row + 2 * lkd + h * vd,
+			           decay, beta, m->att + (size_t)t * c->lin_vh * vd + h * vd, kd, vd);
+		}
+	}
+	return 0;
+}
+
+static void l2norm(float *v, int n, float scale)
+{
+	float s = 0;
+	for (int i = 0; i < n; i++) s += v[i] * v[i];
+	s = scale / sqrtf(s + 1e-6f);
+	for (int i = 0; i < n; i++) v[i] *= s;
+}
+
+/* the token mixer of a DeltaNet layer: m->xn (normalized input) -> m->att (lin_vh * lin_vd per token) */
+static int linear_attention(struct model *m, struct layer *ly, int n)
+{
+	const struct cl_config *c = &m->c;
+	const int H = c->hidden, kd = c->lin_kd, vd = c->lin_vd, lkd = c->lin_kh * kd, lvd = c->lin_vh * vd;
+	const int cd = 2 * lkd + lvd, ck = c->conv_k, nab = 2 * c->lin_vh;
+	int r;
+	if ((r = qmat_mul(&m->E, &ly->lin, n, m->xn, m->qkv, m->lstride))) return r;
+	double ta = now();
+	for (int t = 0; t < n; t++) {
+		const float *x = m->xn + (size_t)t * H;
+		float *ab = m->ab + (size_t)t * nab;
+		for (int i = 0; i < nab; i++) {               /* b and a: small, kept in floats */
+			const float *w = ly->lin_ab + (size_t)i * H;
+			float32x4_t acc = vdupq_n_f32(0);
+			for (int e = 0; e < H; e += 4) acc = vfmaq_f32(acc, vld1q_f32(w + e), vld1q_f32(x + e));
+			ab[i] = vaddvq_f32(acc);
+		}
+		float *row = m->qkv + (size_t)t * m->lstride;
+		for (int ch = 0; ch < cd; ch++) {            /* causal depthwise conv over the last ck inputs, then SiLU */
+			const float *w = ly->conv_w + (size_t)ch * ck;
+			float y = w[ck - 1] * row[ch];
+			for (int i = 0; i < ck - 1; i++) y += w[i] * ly->cst[(size_t)i * cd + ch];
+			for (int i = 0; i < ck - 2; i++) ly->cst[(size_t)i * cd + ch] = ly->cst[(size_t)(i + 1) * cd + ch];
+			ly->cst[(size_t)(ck - 2) * cd + ch] = row[ch];
+			row[ch] = y / (1.0f + expf(-y));
+		}
+		for (int h = 0; h < c->lin_kh; h++) {
+			l2norm(row + h * kd, kd, 1.0f / sqrtf(kd));
+			l2norm(row + lkd + h * kd, kd, 1.0f);
+		}
+	}
+	int nth = c->threads > 0 ? c->threads : 1;
+	if (nth > c->lin_vh) nth = c->lin_vh;
+	pthread_t th[16]; struct lin_job jobs[16];
+	for (int i = 0; i < nth; i++) {
+		jobs[i] = (struct lin_job){ m, ly, n, c->lin_vh * i / nth, c->lin_vh * (i + 1) / nth };
+		if (i) pthread_create(&th[i], 0, lin_heads, &jobs[i]);
+	}
+	lin_heads(&jobs[0]);
+	for (int i = 1; i < nth; i++) pthread_join(th[i], 0);
+	for (int t = 0; t < n; t++)                       /* gated RMSNorm per head: norm(o) * w * silu(z) */
+		for (int h = 0; h < c->lin_vh; h++) {
+			float *o = m->att + (size_t)t * lvd + h * vd;
+			const float *z = m->qkv + (size_t)t * m->lstride + cd + h * vd;
+			rmsnorm(o, o, ly->lin_norm, vd, c->eps);
+			for (int i = 0; i < vd; i++) o[i] *= z[i] / (1.0f + expf(-z[i]));
+		}
+	m->t_attn += now() - ta;
+	return 0;
+}
+
 /* n tokens at positions pos..pos+n-1 (n <= MAX_M); logits of the last one (if logits) */
 static int forward_chunk(struct model *m, const int32_t *tok, int n, int pos, float *logits)
 {
 	const struct cl_config *c = &m->c;
 	const int H = c->hidden, hd = c->head_dim, kvd = c->kv_heads * hd, qd = c->heads * hd, I = c->inter;
-	const int qkvd = qd + 2 * kvd;
+	const int qkvd = m->fstride, rd = m->rd;
 	int r;
 	double t0 = now();
 	for (int t = 0; t < n; t++) qmat_row(&m->embed, tok[t], m->x + (size_t)t * H);
 	for (int l = 0; l < c->layers; l++) {
 		struct layer *ly = &m->L[l];
 		for (int t = 0; t < n; t++) rmsnorm(m->xn + (size_t)t * H, m->x + (size_t)t * H, ly->attn_norm, H, c->eps);
+		if (ly->lin.cpu) {
+			if ((r = linear_attention(m, ly, n))) return r;
+			if ((r = qmat_mul(&m->E, &ly->o, n, m->att, m->tmp, H))) return r;
+			goto ffn;
+		}
 		if ((r = qmat_mul(&m->E, &ly->qkv, n, m->xn, m->qkv, qkvd))) return r;
 		double ta = now();
 		for (int t = 0; t < n; t++) {
@@ -629,10 +822,10 @@ static int forward_chunk(struct model *m, const int32_t *tok, int n, int pos, fl
 			for (int h = 0; h < c->heads + c->kv_heads; h++) {
 				float *hv = v + h * hd;
 				if (c->qk_norm) rmsnorm(hv, hv, h < c->heads ? ly->q_norm : ly->k_norm, hd, c->eps);
-				rope(hv, m->rope_cos + (size_t)p * hd / 2, m->rope_sin + (size_t)p * hd / 2, hd);
+				rope(hv, m->rope_cos + (size_t)p * rd / 2, m->rope_sin + (size_t)p * rd / 2, rd);
 			}
 			for (int kh = 0; kh < c->kv_heads; kh++) {
-				size_t o = (((size_t)l * c->kv_heads + kh) * c->ctx + p) * hd;
+				size_t o = (((size_t)ly->kv * c->kv_heads + kh) * c->ctx + p) * hd;
 				for (int i = 0; i < hd; i++) { m->kc[o + i] = v[qd + kh * hd + i]; m->vc[o + i] = v[qd + kvd + kh * hd + i]; }
 			}
 		}
@@ -647,8 +840,15 @@ static int forward_chunk(struct model *m, const int32_t *tok, int n, int pos, fl
 		}
 		attend(&jobs[0]);
 		for (int i = 1; i < nth; i++) pthread_join(th[i], 0);
+		if (c->attn_gate)                                /* output gate: att *= sigmoid(gate) */
+			for (int t = 0; t < n; t++) {
+				float *o = m->att + (size_t)t * qd;
+				const float *g = m->qkv + (size_t)t * qkvd + qd + 2 * kvd;
+				for (int i = 0; i < qd; i++) o[i] /= 1.0f + expf(-g[i]);
+			}
 		m->t_attn += now() - ta;
 		if ((r = qmat_mul(&m->E, &ly->o, n, m->att, m->tmp, H))) return r;
+	ffn:
 		for (size_t i = 0; i < (size_t)n * H; i++) m->x[i] += m->tmp[i];
 		for (int t = 0; t < n; t++) rmsnorm(m->xn + (size_t)t * H, m->x + (size_t)t * H, ly->ffn_norm, H, c->eps);
 		if ((r = qmat_mul(&m->E, &ly->gu, n, m->xn, m->gu, 2 * I))) return r;
@@ -673,12 +873,31 @@ int cl_forward(void *mp, const int32_t *tok, int n, int pos, float *logits)
 {
 	struct model *m = mp;
 	if (pos < 0 || n < 1 || pos + n > m->c.ctx) return -2;
+	if (m->nlin && pos != m->state_pos) {            /* a recurrent state cannot rewind: start over, or the saved copy */
+		if (pos == 0) memset(m->state, 0, m->state_len * sizeof(float));
+		else if (pos == m->snap_pos) memcpy(m->state, m->snap, m->state_len * sizeof(float));
+		else return -3;
+		m->state_pos = pos;
+	}
 	for (int i = 0; i < n; i += MAX_M) {
 		int k = n - i < MAX_M ? n - i : MAX_M;
+		m->state_pos = -1;                            /* invalid if this fails half way */
 		int r = forward_chunk(m, tok + i, k, pos + i, i + k == n ? logits : 0);
 		if (r) return r;
+		m->state_pos = pos + i + k;
 	}
 	return 0;
+}
+
+/* Recurrent models (Qwen3.5): save the state at the current position, so that a later
+ * cl_forward can start from here again (e.g. the next chat turn after the last prompt).
+ * Returns the saved position, or -1 for models without a recurrent state. */
+int cl_snapshot(void *mp)
+{
+	struct model *m = mp;
+	if (!m->nlin || m->state_pos < 0) return -1;
+	memcpy(m->snap, m->state, m->state_len * sizeof(float));
+	return m->snap_pos = m->state_pos;
 }
 
 /* timing: [0] DSP call wall time, [1] DSP busy time, [2] calls, [3] attention (with [6]), [4] total,

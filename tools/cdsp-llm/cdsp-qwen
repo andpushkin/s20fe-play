@@ -16,8 +16,8 @@
   cdsp-qwen ppl [-m NAME] [FILE]   perplexity over a text (a quick correctness check)
 
 Every matrix multiplication runs on the DSP with 4-bit weights; the CPU does the rest on one
-or two cores. Supported: standard Qwen models (Qwen3 and Qwen2.5 dense, e.g. Qwen3-0.6B,
-Qwen3-1.7B, Qwen3-4B, Qwen2.5-1.5B-Instruct). Not Qwen3.5 (linear attention) or MoE models.
+or two cores. Supported: dense Qwen models: Qwen3.5 (text only: e.g. Qwen3.5-0.8B, -2B,
+-4B), Qwen3 (e.g. Qwen3-0.6B, -1.7B, -4B, -4B-Instruct-2507) and Qwen2.5. Not MoE models.
 
 Runs in Docker: the image s20fe-cdsp-qwen (built from this script on first use) holds Python
 with Hugging Face's transformers/tokenizers (no torch); the DSP library and devices come from
@@ -103,7 +103,8 @@ def host_main(argv):
 
 MODELS = "/models"
 # tensor kinds, as in cdsp_llm.c
-T_EMBED, T_LMHEAD, T_FINAL_NORM, T_ATTN_NORM, T_FFN_NORM, T_QKV, T_QKV_BIAS, T_Q_NORM, T_K_NORM, T_O, T_GU, T_DOWN = range(12)
+(T_EMBED, T_LMHEAD, T_FINAL_NORM, T_ATTN_NORM, T_FFN_NORM, T_QKV, T_QKV_BIAS, T_Q_NORM, T_K_NORM, T_O, T_GU, T_DOWN,
+ T_LIN_IN, T_LIN_AB, T_CONV, T_LIN_PAR, T_LIN_NORM) = range(17)
 TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
                    "special_tokens_map.json", "added_tokens.json", "generation_config.json", "config.json",
                    "chat_template.jinja", "LICENSE", "README.md")
@@ -197,18 +198,29 @@ def convert(repo, keep=False):
     if cfg.get("text_config"):
         cfg = {**cfg, **cfg["text_config"]}
     arch = (cfg.get("architectures") or ["?"])[0]
-    if arch not in ("Qwen3ForCausalLM", "Qwen2ForCausalLM"):
-        die(f"{repo} is a {arch}; supported: Qwen3ForCausalLM and Qwen2ForCausalLM (dense Qwen3 / Qwen2.5)")
-    if cfg.get("rope_scaling"):
-        print(f"[!] rope_scaling {cfg['rope_scaling']} is ignored (fine for contexts up to the original length)")
+    hybrid = arch in ("Qwen3_5ForConditionalGeneration", "Qwen3_5ForCausalLM")
+    if arch not in ("Qwen3ForCausalLM", "Qwen2ForCausalLM") and not hybrid:
+        die(f"{repo} is a {arch}; supported: Qwen3_5ForConditionalGeneration (text only), Qwen3ForCausalLM and "
+            "Qwen2ForCausalLM (dense Qwen3.5 / Qwen3 / Qwen2.5)")
+    rp = cfg.get("rope_parameters") or {}
+    if cfg.get("rope_scaling") or rp.get("rope_type", "default") != "default":
+        print(f"[!] rope scaling {cfg.get('rope_scaling') or rp} is ignored (fine for contexts up to the original length)")
     st = SafeTensors(sorted(os.path.join(src, f) for f in os.listdir(src) if f.endswith(".safetensors")))
+    pre = "model.language_model." if "model.language_model.embed_tokens.weight" in st else "model."
     H, L = cfg["hidden_size"], cfg["num_hidden_layers"]
     nh, nkv = cfg["num_attention_heads"], cfg["num_key_value_heads"]
     hd = cfg.get("head_dim") or H // nh
     I, V = cfg["intermediate_size"], cfg["vocab_size"]
     tied = bool(cfg.get("tie_word_embeddings")) or "lm_head.weight" not in st
-    qk_norm = "model.layers.0.self_attn.q_norm.weight" in st
-    bias = "model.layers.0.self_attn.q_proj.bias" in st
+    types = cfg.get("layer_types") or ["full_attention"] * L
+    full0 = types.index("full_attention")
+    qk_norm = f"{pre}layers.{full0}.self_attn.q_norm.weight" in st
+    bias = f"{pre}layers.{full0}.self_attn.q_proj.bias" in st
+    gate = bool(cfg.get("attn_output_gate")) and hybrid
+    theta = cfg.get("rope_theta") or rp.get("rope_theta", 1e6)
+    rot = int(hd * rp.get("partial_rotary_factor", cfg.get("partial_rotary_factor", 1.0)))
+    # Qwen3.5's RMSNorms scale by (1 + weight): stored as plain weights here (not the gated one)
+    norm = (lambda w: w + 1) if hybrid else (lambda w: w)
     os.makedirs(out + ".part", exist_ok=True)
     tensors = []
     fh = open(os.path.join(out + ".part", "model.cdsp"), "wb")
@@ -219,20 +231,22 @@ def convert(repo, keep=False):
         fh.write(b"\0" * ((-fh.tell()) % 4096))
         return off
 
-    def q4(kind, layer, names, rows_chunk=8192):
-        Ws = [n for n in names]
-        n = sum(st.shape(x)[0] for x in Ws)
-        K = st.shape(Ws[0])[1]
+    def q4(kind, layer, parts, rows_chunk=8192):
+        """parts: tensor names or float arrays [rows, K], stacked into one matrix"""
+        shape = lambda x: x.shape if hasattr(x, "shape") else st.shape(x)
+        n = sum(shape(x)[0] for x in parts)
+        K = shape(parts[0])[1]
         off = fh.tell()
         scales = []
-        for x in Ws:                    # big tensors (the embedding) in slices of rows
-            nx = st.shape(x)[0]
+        for x in parts:                 # big tensors (the embedding) in slices of rows
+            nx = shape(x)[0]
+            if nx % 32 and x is not parts[-1]:
+                die("row counts that are not a multiple of 32 inside a fused matrix are not supported")
             for r0 in range(0, nx, rows_chunk):
-                stream, S = quant_q4(st.get(x, (r0, min(nx, r0 + rows_chunk))))
+                rows = (r0, min(nx, r0 + rows_chunk))
+                stream, S = quant_q4(x[rows[0]:rows[1]] if hasattr(x, "shape") else st.get(x, rows))
                 fh.write(stream)
                 scales.append(S)
-        if n % 32:
-            die("row counts that are not a multiple of 32 inside a fused matrix are not supported")
         size = fh.tell() - off
         fh.write(b"\0" * ((-fh.tell()) % 4096))
         off2 = put(np.concatenate(scales).tobytes())
@@ -242,24 +256,46 @@ def convert(repo, keep=False):
         arr = np.ascontiguousarray(arr, np.float32)
         tensors.append(dict(kind=kind, layer=layer, offset=put(arr.tobytes()), size=arr.nbytes, offset2=0, n=arr.size, k=1))
 
-    print(f"[*] converting: {L} layers, hidden {H}, heads {nh}/{nkv}x{hd}, ffn {I}, vocab {V}" +
-          (", tied embeddings" if tied else "") + (", qk-norm" if qk_norm else "") + (", qkv bias" if bias else ""))
-    q4(T_EMBED, -1, ["model.embed_tokens.weight"])
+    nlin = types.count("linear_attention")
+    print(f"[*] converting: {L} layers" + (f" ({nlin} Gated DeltaNet)" if nlin else "") +
+          f", hidden {H}, heads {nh}/{nkv}x{hd}, ffn {I}, vocab {V}" + (", tied embeddings" if tied else "") +
+          (", qk-norm" if qk_norm else "") + (", qkv bias" if bias else "") + (", gated attention" if gate else "") +
+          (f", RoPE on {rot} of {hd}" if rot != hd else ""))
+    q4(T_EMBED, -1, [pre + "embed_tokens.weight"])
     if not tied:
         q4(T_LMHEAD, -1, ["lm_head.weight"])
-    f32(T_FINAL_NORM, -1, st.get("model.norm.weight"))
+    f32(T_FINAL_NORM, -1, norm(st.get(pre + "norm.weight")))
+    lin = {}
     for l in range(L):
-        p = f"model.layers.{l}."
+        p = f"{pre}layers.{l}."
         print(f"\r    layer {l + 1}/{L}", end="", flush=True)
-        f32(T_ATTN_NORM, l, st.get(p + "input_layernorm.weight"))
-        f32(T_FFN_NORM, l, st.get(p + "post_attention_layernorm.weight"))
-        q4(T_QKV, l, [p + f"self_attn.{x}_proj.weight" for x in "qkv"])
-        if bias:
-            f32(T_QKV_BIAS, l, np.concatenate([st.get(p + f"self_attn.{x}_proj.bias") for x in "qkv"]))
-        if qk_norm:
-            f32(T_Q_NORM, l, st.get(p + "self_attn.q_norm.weight"))
-            f32(T_K_NORM, l, st.get(p + "self_attn.k_norm.weight"))
-        q4(T_O, l, [p + "self_attn.o_proj.weight"])
+        f32(T_ATTN_NORM, l, norm(st.get(p + "input_layernorm.weight")))
+        f32(T_FFN_NORM, l, norm(st.get(p + "post_attention_layernorm.weight")))
+        if types[l] == "linear_attention":
+            a = p + "linear_attn."
+            kh, vh = cfg["linear_num_key_heads"], cfg["linear_num_value_heads"]
+            lin = dict(lin_kh=kh, lin_vh=vh, lin_kd=cfg["linear_key_head_dim"], lin_vd=cfg["linear_value_head_dim"],
+                       conv_k=cfg["linear_conv_kernel_dim"])
+            q4(T_LIN_IN, l, [a + "in_proj_qkv.weight", a + "in_proj_z.weight"])
+            f32(T_LIN_AB, l, np.concatenate([st.get(a + "in_proj_b.weight"), st.get(a + "in_proj_a.weight")]))
+            cw = st.get(a + "conv1d.weight")
+            f32(T_CONV, l, cw.reshape(cw.shape[0], -1))
+            f32(T_LIN_PAR, l, np.concatenate([-np.exp(st.get(a + "A_log")), st.get(a + "dt_bias")]))
+            f32(T_LIN_NORM, l, st.get(a + "norm.weight"))
+            q4(T_O, l, [a + "out_proj.weight"])
+        else:
+            if gate:                    # q_proj rows per head: [query (hd), gate (hd)] -> all queries, ..., all gates
+                qg = st.get(p + "self_attn.q_proj.weight").reshape(nh, 2, hd, H)
+                q4(T_QKV, l, [qg[:, 0].reshape(nh * hd, H), p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight",
+                              qg[:, 1].reshape(nh * hd, H)])
+            else:
+                q4(T_QKV, l, [p + f"self_attn.{x}_proj.weight" for x in "qkv"])
+            if bias:
+                f32(T_QKV_BIAS, l, np.concatenate([st.get(p + f"self_attn.{x}_proj.bias") for x in "qkv"]))
+            if qk_norm:
+                f32(T_Q_NORM, l, norm(st.get(p + "self_attn.q_norm.weight")))
+                f32(T_K_NORM, l, norm(st.get(p + "self_attn.k_norm.weight")))
+            q4(T_O, l, [p + "self_attn.o_proj.weight"])
         q4(T_GU, l, [p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"])
         q4(T_DOWN, l, [p + "mlp.down_proj.weight"])
     print()
@@ -269,8 +305,8 @@ def convert(repo, keep=False):
             shutil.copy(os.path.join(src, f), os.path.join(out + ".part", f))
     meta = dict(format=1, repo=repo, config=dict(
         hidden=H, layers=L, heads=nh, kv_heads=nkv, head_dim=hd, inter=I, vocab=V, qk_norm=int(qk_norm),
-        qkv_bias=int(bias), tied=int(tied), eps=cfg.get("rms_norm_eps", 1e-6), theta=cfg.get("rope_theta", 1e6),
-        max_ctx=cfg.get("max_position_embeddings", 32768)), tensors=tensors)
+        qkv_bias=int(bias), tied=int(tied), eps=cfg.get("rms_norm_eps", 1e-6), theta=theta,
+        max_ctx=cfg.get("max_position_embeddings", 32768), rot_dim=rot, attn_gate=int(gate), **lin), tensors=tensors)
     json.dump(meta, open(os.path.join(out + ".part", "model.json"), "w"), indent=1)
     os.rename(out + ".part", out)
     size = os.path.getsize(os.path.join(out, "model.cdsp"))
@@ -296,7 +332,9 @@ class Model:
         class Cfg(ctypes.Structure):
             _fields_ = [(f, ctypes.c_int32) for f in ("hidden", "layers", "heads", "kv_heads", "head_dim", "inter", "vocab",
                                                       "ctx", "qk_norm", "qkv_bias", "tied", "lanes", "threads", "pad")] + \
-                       [("eps", ctypes.c_float), ("theta", ctypes.c_float)]
+                       [("eps", ctypes.c_float), ("theta", ctypes.c_float)] + \
+                       [(f, ctypes.c_int32) for f in ("rot_dim", "attn_gate", "lin_kh", "lin_vh", "lin_kd", "lin_vd",
+                                                      "conv_k", "pad2")]
 
         class Ten(ctypes.Structure):
             _fields_ = [("kind", ctypes.c_int32), ("layer", ctypes.c_int32), ("offset", ctypes.c_uint64),
@@ -305,13 +343,17 @@ class Model:
         cfg = Cfg(**{k: c[k] for k in ("hidden", "layers", "heads", "kv_heads", "head_dim", "inter", "vocab",
                                         "qk_norm", "qkv_bias", "tied")}, ctx=self.ctx,
                   lanes=int(os.environ.get("CDSP_LLM_LANES", "4")), threads=int(os.environ.get("CDSP_LLM_THREADS", "2")),
-                  eps=c["eps"], theta=c["theta"])
+                  eps=c["eps"], theta=c["theta"],
+                  **{k: c.get(k, 0) for k in ("rot_dim", "attn_gate", "lin_kh", "lin_vh", "lin_kd", "lin_vd", "conv_k")})
+        self.recurrent = c.get("lin_vh", 0) > 0     # Qwen3.5: a state that cannot rewind (one saved copy)
+        self.snap = None
         ts = (Ten * len(meta["tensors"]))(*[Ten(**t) for t in meta["tensors"]])
         lib.cl_load.restype = ctypes.c_void_p
         lib.cl_load.argtypes = [ctypes.c_char_p, ctypes.POINTER(Cfg), ctypes.POINTER(Ten), ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
         lib.cl_forward.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
         lib.cl_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double)]
         lib.cl_free.argtypes = [ctypes.c_void_p]
+        lib.cl_snapshot.argtypes = [ctypes.c_void_p]
         err = ctypes.create_string_buffer(512)
         self.lib, self.ct = lib, ctypes
         self.h = lib.cl_load(os.path.join(d, "model.cdsp").encode(), ctypes.byref(cfg), ts, len(ts), err, len(err))
@@ -351,8 +393,18 @@ class Model:
             n += 1
         if n == len(toks):
             n -= 1                      # feed at least one token to get logits
+        if self.recurrent:              # only where a state exists: the end, the saved copy, or the start
+            n = max(p for p in (0, self.snap, len(self.tokens)) if p is not None and p <= n)
+            if self.snap is not None and self.snap > n:
+                self.snap = None        # the tokens after n change: that copy is stale
         self.pos, self.tokens = n, self.tokens[:n]
         return toks[n:]
+
+    def snapshot(self):
+        """Save the recurrent state here (Qwen3.5), so a later rewind can come back to this point."""
+        if self.recurrent:
+            p = self.lib.cl_snapshot(self.h)
+            self.snap = p if p >= 0 else None
 
     def stats(self):
         out = (self.ct.c_double * 7)()
@@ -427,6 +479,7 @@ def chat(argv):
         todo = m.rewind(list(ids))
         s0, t0 = m.stats(), time.time()
         logits = m.feed(todo)
+        m.snapshot()                    # the next turn repeats this prompt
         t1 = time.time()
         out, shown, n = [], "", 0
         while n < a.max_tokens:

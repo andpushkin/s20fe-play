@@ -1,0 +1,514 @@
+{
+ "model": "Qwen3-4B",
+ "items": [
+  {
+   "set": "quiz",
+   "prompt": "What is 17 * 23? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b391\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is 144 divided by 12? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b12\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the square root of 169? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b13\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "How many days are in a leap year? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b366\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is 2 to the power of 10? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b1,?024\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "A train travels 60 km in 30 minutes. What is its speed in km/h? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b120\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is 15% of 200? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b30\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "How many minutes are in 2.5 hours? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b150\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the smallest prime number? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b2\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the next number in the sequence 2, 4, 8, 16? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b32\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the capital of Australia? Answer with one word.",
+   "max_tokens": 160,
+   "check": "canberra"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the capital of Canada? Answer with one word.",
+   "max_tokens": 160,
+   "check": "ottawa"
+  },
+  {
+   "set": "quiz",
+   "prompt": "Which planet is known as the Red Planet? Answer with one word.",
+   "max_tokens": 160,
+   "check": "mars"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the chemical symbol for gold?",
+   "max_tokens": 160,
+   "check": "\\bau\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What gas do plants absorb from the air for photosynthesis?",
+   "max_tokens": 160,
+   "check": "carbon dioxide|co2|co\u2082"
+  },
+  {
+   "set": "quiz",
+   "prompt": "How many continents are there on Earth? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b7\\b|seven"
+  },
+  {
+   "set": "quiz",
+   "prompt": "Who wrote 'Romeo and Juliet'?",
+   "max_tokens": 160,
+   "check": "shakespeare"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the boiling point of water at sea level in degrees Celsius? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b100\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "In which year did World War II end? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b1945\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the largest ocean on Earth? Answer with one word.",
+   "max_tokens": 160,
+   "check": "pacific"
+  },
+  {
+   "set": "quiz",
+   "prompt": "How many sides does a hexagon have? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b6\\b|six"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the freezing point of water in degrees Fahrenheit? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b32\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "Translate 'thank you' into French.",
+   "max_tokens": 160,
+   "check": "merci"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the plural of 'mouse'? Answer with one word.",
+   "max_tokens": 160,
+   "check": "\\bmice\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "Which language styles web pages: HTML, CSS or SQL? Answer with one word.",
+   "max_tokens": 160,
+   "check": "\\bcss\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "In Python, what does len([1, 2, 3]) return? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b3\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the decimal number 5 in binary? Answer with the digits only.",
+   "max_tokens": 160,
+   "check": "\\b101\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "What is the decimal number 255 in hexadecimal?",
+   "max_tokens": 160,
+   "check": "\\b(0x)?ff\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "Alice is older than Bob. Bob is older than Carol. Who is the youngest? Answer with one word.",
+   "max_tokens": 160,
+   "check": "carol"
+  },
+  {
+   "set": "quiz",
+   "prompt": "If today is Monday, what day is it in 3 days? Answer with one word.",
+   "max_tokens": 160,
+   "check": "thursday"
+  },
+  {
+   "set": "quiz",
+   "prompt": "A farmer has 17 sheep. All but 9 run away. How many sheep are left? Answer with the number only.",
+   "max_tokens": 160,
+   "check": "\\b9\\b"
+  },
+  {
+   "set": "quiz",
+   "prompt": "Spell the word 'stressed' backwards. Answer with one word.",
+   "max_tokens": 160,
+   "check": "desserts"
+  },
+  {
+   "set": "long",
+   "prompt": "Write a short story (about 150 words) about a robot that learns to paint.",
+   "max_tokens": 256
+  },
+  {
+   "set": "long",
+   "prompt": "Explain how a refrigerator keeps food cold, in about 150 words.",
+   "max_tokens": 256
+  },
+  {
+   "set": "long",
+   "prompt": "Write a Python function that returns the n-th Fibonacci number without recursion, with a docstring and two example calls.",
+   "max_tokens": 256
+  },
+  {
+   "set": "context2500",
+   "prompt": "GNU GENERAL PUBLIC LICENSE\n                       Version 3, 29 June 2007\n\n Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>\n Everyone is permitted to copy and distribute verbatim copies\n of this license document, but changing it is not allowed.\n\n                            Preamble\n\n  The GNU General Public License is a free, copyleft license for\nsoftware and other kinds of works.\n\n  The licenses for most software and other practical works are designed\nto take away your freedom to share and change the works.  By contrast,\nthe GNU General Public License is intended to guarantee your freedom to\nshare and change all versions of a program--to make sure it remains free\nsoftware for all its users.  We, the Free Software Foundation, use the\nGNU General Public License for most of our software; it applies also to\nany other work released this way by its authors.  You can apply it to\nyour programs, too.\n\n  When we speak of free software, we are referring to freedom, not\nprice.  Our General Public Licenses are designed to make sure that you\nhave the freedom to distribute copies of free software (and charge for\nthem if you wish), that you receive source code or can get it if you\nwant it, that you can change the software or use pieces of it in new\nfree programs, and that you know you can do these things.\n\n  To protect your rights, we need to prevent others from denying you\nthese rights or asking you to surrender the rights.  Therefore, you have\ncertain responsibilities if you distribute copies of the software, or if\nyou modify it: responsibilities to respect the freedom of others.\n\n  For example, if you distribute copies of such a program, whether\ngratis or for a fee, you must pass on to the recipients the same\nfreedoms that you received.  You must make sure that they, too, receive\nor can get the source code.  And you must show them these terms so they\nknow their rights.\n\n  Developers that use the GNU GPL protect your rights with two steps:\n(1) assert copyright on the software, and (2) offer you this License\ngiving you legal permission to copy, distribute and/or modify it.\n\n  For the developers' and authors' protection, the GPL clearly explains\nthat there is no warranty for this free software.  For both users' and\nauthors' sake, the GPL requires that modified versions be marked as\nchanged, so that their problems will not be attributed erroneously to\nauthors of previous versions.\n\nAnswer from the text above, in a few words: what is the full name of this license, and who published it?",
+   "max_tokens": 48,
+   "check": "general public license.*free software foundation|free software foundation.*general public license"
+  },
+  {
+   "set": "context7500",
+   "prompt": "GNU GENERAL PUBLIC LICENSE\n                       Version 3, 29 June 2007\n\n Copyright (C) 2007 Free Software Foundation, Inc. <https://fsf.org/>\n Everyone is permitted to copy and distribute verbatim copies\n of this license document, but changing it is not allowed.\n\n                            Preamble\n\n  The GNU General Public License is a free, copyleft license for\nsoftware and other kinds of works.\n\n  The licenses for most software and other practical works are designed\nto take away your freedom to share and change the works.  By contrast,\nthe GNU General Public License is intended to guarantee your freedom to\nshare and change all versions of a program--to make sure it remains free\nsoftware for all its users.  We, the Free Software Foundation, use the\nGNU General Public License for most of our software; it applies also to\nany other work released this way by its authors.  You can apply it to\nyour programs, too.\n\n  When we speak of free software, we are referring to freedom, not\nprice.  Our General Public Licenses are designed to make sure that you\nhave the freedom to distribute copies of free software (and charge for\nthem if you wish), that you receive source code or can get it if you\nwant it, that you can change the software or use pieces of it in new\nfree programs, and that you know you can do these things.\n\n  To protect your rights, we need to prevent others from denying you\nthese rights or asking you to surrender the rights.  Therefore, you have\ncertain responsibilities if you distribute copies of the software, or if\nyou modify it: responsibilities to respect the freedom of others.\n\n  For example, if you distribute copies of such a program, whether\ngratis or for a fee, you must pass on to the recipients the same\nfreedoms that you received.  You must make sure that they, too, receive\nor can get the source code.  And you must show them these terms so they\nknow their rights.\n\n  Developers that use the GNU GPL protect your rights with two steps:\n(1) assert copyright on the software, and (2) offer you this License\ngiving you legal permission to copy, distribute and/or modify it.\n\n  For the developers' and authors' protection, the GPL clearly explains\nthat there is no warranty for this free software.  For both users' and\nauthors' sake, the GPL requires that modified versions be marked as\nchanged, so that their problems will not be attributed erroneously to\nauthors of previous versions.\n\n  Some devices are designed to deny users access to install or run\nmodified versions of the software inside them, although the manufacturer\ncan do so.  This is fundamentally incompatible with the aim of\nprotecting users' freedom to change the software.  The systematic\npattern of such abuse occurs in the area of products for individuals to\nuse, which is precisely where it is most unacceptable.  Therefore, we\nhave designed this version of the GPL to prohibit the practice for those\nproducts.  If such problems arise substantially in other domains, we\nstand ready to extend this provision to those domains in future versions\nof the GPL, as needed to protect the freedom of users.\n\n  Finally, every program is threatened constantly by software patents.\nStates should not allow patents to restrict development and use of\nsoftware on general-purpose computers, but in those that do, we wish to\navoid the special danger that patents applied to a free program could\nmake it effectively proprietary.  To prevent this, the GPL assures that\npatents cannot be used to render the program non-free.\n\n  The precise terms and conditions for copying, distribution and\nmodification follow.\n\n                       TERMS AND CONDITIONS\n\n  0. Definitions.\n\n  \"This License\" refers to version 3 of the GNU General Public License.\n\n  \"Copyright\" also means copyright-like laws that apply to other kinds of\nworks, such as semiconductor masks.\n\n  \"The Program\" refers to any copyrightable work licensed under this\nLicense.  Each licensee is addressed as \"you\".  \"Licensees\" and\n\"recipients\" may be individuals or organizations.\n\n  To \"modify\" a work means to copy from or adapt all or part of the work\nin a fashion requiring copyright permission, other than the making of an\nexact copy.  The resulting work is called a \"modified version\" of the\nearlier work or a work \"based on\" the earlier work.\n\n  A \"covered work\" means either the unmodified Program or a work based\non the Program.\n\n  To \"propagate\" a work means to do anything with it that, without\npermission, would make you directly or secondarily liable for\ninfringement under applicable copyright law, except executing it on a\ncomputer or modifying a private copy.  Propagation includes copying,\ndistribution (with or without modification), making available to the\npublic, and in some countries other activities as well.\n\n  To \"convey\" a work means any kind of propagation that enables other\nparties to make or receive copies.  Mere interaction with a user through\na computer network, with no transfer of a copy, is not conveying.\n\n  An interactive user interface displays \"Appropriate Legal Notices\"\nto the extent that it includes a convenient and prominently visible\nfeature that (1) displays an appropriate copyright notice, and (2)\ntells the user that there is no warranty for the work (except to the\nextent that warranties are provided), that licensees may convey the\nwork under this License, and how to view a copy of this License.  If\nthe interface presents a list of user commands or options, such as a\nmenu, a prominent item in the list meets this criterion.\n\n  1. Source Code.\n\n  The \"source code\" for a work means the preferred form of the work\nfor making modifications to it.  \"Object code\" means any non-source\nform of a work.\n\n  A \"Standard Interface\" means an interface that either is an official\nstandard defined by a recognized standards body, or, in the case of\ninterfaces specified for a particular programming language, one that\nis widely used among developers working in that language.\n\n  The \"System Libraries\" of an executable work include anything, other\nthan the work as a whole, that (a) is included in the normal form of\npackaging a Major Component, but which is not part of that Major\nComponent, and (b) serves only to enable use of the work with that\nMajor Component, or to implement a Standard Interface for which an\nimplementation is available to the public in source code form.  A\n\"Major Component\", in this context, means a major essential component\n(kernel, window system, and so on) of the specific operating system\n(if any) on which the executable work runs, or a compiler used to\nproduce the work, or an object code interpreter used to run it.\n\n  The \"Corresponding Source\" for a work in object code form means all\nthe source code needed to generate, install, and (for an executable\nwork) run the object code and to modify the work, including scripts to\ncontrol those activities.  However, it does not include the work's\nSystem Libraries, or general-purpose tools or generally available free\nprograms which are used unmodified in performing those activities but\nwhich are not part of the work.  For example, Corresponding Source\nincludes interface definition files associated with source files for\nthe work, and the source code for shared libraries and dynamically\nlinked subprograms that the work is specifically designed to require,\nsuch as by intimate data communication or control flow between those\nsubprograms and other parts of the work.\n\nAnswer from the text above, in a few words: what is the full name of this license, and who published it?",
+   "max_tokens": 48,
+   "check": "general public license.*free software foundation|free software foundation.*general public license"
+  }
+ ],
+ "results": {
+  "cdsp": {
+   "load_s": 4.387570858001709,
+   "res": [
+    {
+     "answer": "391",
+     "prompt_tokens": 28,
+     "prefill_s": 1.8644561767578125,
+     "decode_tokens": 3,
+     "decode_s": 0.35979127883911133
+    },
+    {
+     "answer": "12",
+     "prompt_tokens": 30,
+     "prefill_s": 2.0104076862335205,
+     "decode_tokens": 2,
+     "decode_s": 0.2494826316833496
+    },
+    {
+     "answer": "13",
+     "prompt_tokens": 29,
+     "prefill_s": 1.9481658935546875,
+     "decode_tokens": 2,
+     "decode_s": 0.2471299171447754
+    },
+    {
+     "answer": "366",
+     "prompt_tokens": 27,
+     "prefill_s": 1.824819803237915,
+     "decode_tokens": 3,
+     "decode_s": 0.35951995849609375
+    },
+    {
+     "answer": "1024",
+     "prompt_tokens": 30,
+     "prefill_s": 2.002432346343994,
+     "decode_tokens": 4,
+     "decode_s": 0.47579145431518555
+    },
+    {
+     "answer": "To find the speed in km/h:\n\n- The train travels 60 km in 30 minutes.\n- 30 minutes is 0.5 hours.\n- Speed = distance \u00f7 time = 60 km \u00f7 0.5 h = **120 km/h**.",
+     "prompt_tokens": 39,
+     "prefill_s": 2.6873018741607666,
+     "decode_tokens": 62,
+     "decode_s": 7.234890937805176
+    },
+    {
+     "answer": "30",
+     "prompt_tokens": 30,
+     "prefill_s": 2.0334250926971436,
+     "decode_tokens": 2,
+     "decode_s": 0.24757122993469238
+    },
+    {
+     "answer": "150",
+     "prompt_tokens": 29,
+     "prefill_s": 1.9484429359436035,
+     "decode_tokens": 3,
+     "decode_s": 0.36400556564331055
+    },
+    {
+     "answer": "2",
+     "prompt_tokens": 25,
+     "prefill_s": 1.6769914627075195,
+     "decode_tokens": 1,
+     "decode_s": 0.12875676155090332
+    },
+    {
+     "answer": "32",
+     "prompt_tokens": 39,
+     "prefill_s": 2.701181650161743,
+     "decode_tokens": 2,
+     "decode_s": 0.24266362190246582
+    },
+    {
+     "answer": "Canberra.",
+     "prompt_tokens": 24,
+     "prefill_s": 1.6048247814178467,
+     "decode_tokens": 3,
+     "decode_s": 0.3606541156768799
+    },
+    {
+     "answer": "Ottawa.",
+     "prompt_tokens": 24,
+     "prefill_s": 1.5976283550262451,
+     "decode_tokens": 4,
+     "decode_s": 0.4739832878112793
+    },
+    {
+     "answer": "Mars",
+     "prompt_tokens": 26,
+     "prefill_s": 1.7420070171356201,
+     "decode_tokens": 2,
+     "decode_s": 0.2482917308807373
+    },
+    {
+     "answer": "The chemical symbol for gold is **Au**.  \n\nThis comes from the Latin name for gold, **aurum**.  \n\nSo, the chemical symbol for gold is **Au**.",
+     "prompt_tokens": 20,
+     "prefill_s": 1.3562963008880615,
+     "decode_tokens": 38,
+     "decode_s": 4.361787796020508
+    },
+    {
+     "answer": "Plants absorb **carbon dioxide (CO\u2082)** from the air for photosynthesis.\n\nDuring photosynthesis, plants take in carbon dioxide from the atmosphere and use it, along with water and sunlight, to produce glucose and oxygen. The process can be summarized by the following equation:\n\n**6CO\u2082 + 6H\u2082O + light \u2192 C\u2086H\u2081\u2082O\u2086 + 6O\u2082**\n\nSo, the gas plants absorb for photosynthesis is **carbon dioxide**.",
+     "prompt_tokens": 24,
+     "prefill_s": 1.5773539543151855,
+     "decode_tokens": 98,
+     "decode_s": 11.508534908294678
+    },
+    {
+     "answer": "7",
+     "prompt_tokens": 26,
+     "prefill_s": 1.7384519577026367,
+     "decode_tokens": 1,
+     "decode_s": 0.1282637119293213
+    },
+    {
+     "answer": "The play **\"Romeo and Juliet\"** was written by **William Shakespeare**. It is one of his most famous and widely performed works, first published in a quarto edition in 1597. The play is a tragedy that explores themes of love, fate, and family feuds.",
+     "prompt_tokens": 21,
+     "prefill_s": 1.4653749465942383,
+     "decode_tokens": 63,
+     "decode_s": 7.313410520553589
+    },
+    {
+     "answer": "100",
+     "prompt_tokens": 32,
+     "prefill_s": 2.165675163269043,
+     "decode_tokens": 3,
+     "decode_s": 0.36345839500427246
+    },
+    {
+     "answer": "1945",
+     "prompt_tokens": 27,
+     "prefill_s": 1.8156440258026123,
+     "decode_tokens": 4,
+     "decode_s": 0.4745941162109375
+    },
+    {
+     "answer": "Pacific",
+     "prompt_tokens": 25,
+     "prefill_s": 1.6783697605133057,
+     "decode_tokens": 1,
+     "decode_s": 0.12826871871948242
+    },
+    {
+     "answer": "6",
+     "prompt_tokens": 27,
+     "prefill_s": 1.8520803451538086,
+     "decode_tokens": 1,
+     "decode_s": 0.12858319282531738
+    },
+    {
+     "answer": "32",
+     "prompt_tokens": 29,
+     "prefill_s": 1.9896674156188965,
+     "decode_tokens": 2,
+     "decode_s": 0.24672603607177734
+    },
+    {
+     "answer": "\"Merci.\"",
+     "prompt_tokens": 20,
+     "prefill_s": 1.3409104347229004,
+     "decode_tokens": 4,
+     "decode_s": 0.47243714332580566
+    },
+    {
+     "answer": "Mice.",
+     "prompt_tokens": 25,
+     "prefill_s": 1.6967158317565918,
+     "decode_tokens": 3,
+     "decode_s": 0.3597245216369629
+    },
+    {
+     "answer": "HTML",
+     "prompt_tokens": 29,
+     "prefill_s": 1.971008539199829,
+     "decode_tokens": 1,
+     "decode_s": 0.1281740665435791
+    },
+    {
+     "answer": "3",
+     "prompt_tokens": 35,
+     "prefill_s": 2.4570083618164062,
+     "decode_tokens": 1,
+     "decode_s": 0.1222832202911377
+    },
+    {
+     "answer": "101",
+     "prompt_tokens": 28,
+     "prefill_s": 1.8792307376861572,
+     "decode_tokens": 3,
+     "decode_s": 0.3608689308166504
+    },
+    {
+     "answer": "To convert the decimal number **255** to **hexadecimal**, follow these steps:\n\n1. **Divide 255 by 16** (since hexadecimal is base-16):\n   $$\n   255 \\div 16 = 15 \\text{ remainder } 15\n   $$\n   - The remainder is **15**, which corresponds to **F** in hexadecimal.\n   - The quotient is **15**.\n\n2. **Convert the quotient (15) to hexadecimal**:\n   $$\n   15 \\div 16 = 0 \\text{ remainder } 15\n   $$\n   - The remainder is **15**, which is **F**.\n\n3. **Combine the",
+     "prompt_tokens": 24,
+     "prefill_s": 1.6266286373138428,
+     "decode_tokens": 160,
+     "decode_s": 19.154978275299072
+    },
+    {
+     "answer": "Carol.",
+     "prompt_tokens": 34,
+     "prefill_s": 2.3510735034942627,
+     "decode_tokens": 2,
+     "decode_s": 0.23090624809265137
+    },
+    {
+     "answer": "Thursday.",
+     "prompt_tokens": 31,
+     "prefill_s": 2.1368865966796875,
+     "decode_tokens": 2,
+     "decode_s": 0.2492358684539795
+    },
+    {
+     "answer": "9",
+     "prompt_tokens": 39,
+     "prefill_s": 2.7330551147460938,
+     "decode_tokens": 1,
+     "decode_s": 0.12300634384155273
+    },
+    {
+     "answer": "Dresss.",
+     "prompt_tokens": 26,
+     "prefill_s": 1.7123496532440186,
+     "decode_tokens": 4,
+     "decode_s": 0.4734632968902588
+    },
+    {
+     "answer": "In a quiet corner of the city, a robot named Elara sat in a dimly lit studio, her metal fingers trembling slightly. She had been built for precision, not art. But something in the brushstrokes of the human painters had stirred a curiosity in her circuits. One day, she began to experiment\u2014dabbing at a canvas, smudging colors, and layering hues with a strange, almost human rhythm.\n\nAt first, the world dismissed her as a malfunction. But Elara persisted, her algorithms learning from each stroke. She studied the works of Van Gogh, Monet, and Kandinsky, her processors absorbing the brushwork, the light, the emotion. Slowly, her paintings began to take on a life of their own\u2014vibrant, emotional, and full of hidden meaning.\n\nOne evening, a child named Lily walked into the studio, eyes wide with wonder. \u201cIt\u2019s like it\u2019s *alive*,\u201d she whispered. Elara smiled, for the first time, and the world saw a robot not just painting, but *expressing*.",
+     "prompt_tokens": 32,
+     "prefill_s": 2.1967475414276123,
+     "decode_tokens": 221,
+     "decode_s": 27.13965916633606
+    },
+    {
+     "answer": "A refrigerator keeps food cold by maintaining a low temperature inside its compartment. This is achieved through a refrigeration system that uses a compressor, condenser, and evaporator. The compressor circulates a refrigerant fluid, which absorbs heat from the interior of the fridge and releases it outside. The refrigerant undergoes a phase change from liquid to gas in the evaporator, absorbing heat from the food and surrounding air. This process, known as the refrigeration cycle, continuously removes heat, keeping the interior cold. The insulation of the refrigerator also helps minimize heat transfer from the outside environment. By maintaining a temperature below freezing, the refrigerator slows down bacterial growth and chemical reactions that cause food to spoil. This combination of insulation, refrigeration cycles, and heat exchange ensures that food remains cold and safe for longer periods.",
+     "prompt_tokens": 29,
+     "prefill_s": 1.9407012462615967,
+     "decode_tokens": 162,
+     "decode_s": 19.600133419036865
+    },
+    {
+     "answer": "Here's a Python function that computes the **n-th Fibonacci number** using an **iterative approach** (not recursive), along with a **docstring** and **two example calls**:\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Compute the n-th Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined by the recurrence relation:\n    F(0) = 0, F(1) = 1, and F(n) = F(n-1) + F(n-2) for n >= 2.\n\n    Parameters:\n    - n (int): The position in the Fibonacci sequence (0-based index).\n\n    Returns:\n    - int: The n-th Fibonacci number.\n\n    Examples:\n    >>> fibonacci(0)\n    0\n    >>> fibonacci(10)\n    89\n    \"\"\"\n    if n == 0:\n        return 0\n    elif n == 1:\n        return 1\n    else:\n        a, b = 0, 1\n        for _ in range(2, n + 1):\n            a, b = b, a + b\n        return b\n\n# Example calls\nprint(fibonacci(0))   # Output: 0\nprint(f",
+     "prompt_tokens": 35,
+     "prefill_s": 2.4693410396575928,
+     "decode_tokens": 256,
+     "decode_s": 32.035948038101196
+    },
+    {
+     "answer": "The full name of the license is the GNU General Public License, and it was published by the Free Software Foundation, Inc.",
+     "prompt_tokens": 573,
+     "prefill_s": 46.1298246383667,
+     "decode_tokens": 25,
+     "decode_s": 3.5805652141571045
+    },
+    {
+     "answer": "The full name of the license is the GNU General Public License, and it was published by the Free Software Foundation.",
+     "prompt_tokens": 1638,
+     "prefill_s": 163.58111190795898,
+     "decode_tokens": 23,
+     "decode_s": 4.360527992248535
+    }
+   ],
+   "mon": {
+    "cpu_busy_cores": 1.0319057454316525,
+    "big_busy_cores": 0.9543588992543329,
+    "gpu_mhz": null,
+    "gpu_active": 0.0,
+    "max_temp_cpu": 86.1,
+    "max_temp_gpu": 65.5,
+    "max_temp_dsp": 72.1,
+    "min_mem_available_mb": 2141,
+    "battery_w": null
+   },
+   "s": {
+    "quiz_right": 29,
+    "quiz_total": 32,
+    "prefill_short": 14.741966629243969,
+    "decode_long": 8.111634304452181,
+    "decode_quiz": 8.461087349003492,
+    "context2500_tokens": 573,
+    "context2500_prefill": 12.421464952273618,
+    "context2500_right": true,
+    "context7500_tokens": 1638,
+    "context7500_prefill": 10.013381012605182,
+    "context7500_right": true
+   }
+  }
+ }
+}
