@@ -799,290 +799,290 @@
    }
   },
   "cdsp": {
-   "load_s": 6.84989857673645,
+   "load_s": 7.524282455444336,
    "res": [
     {
      "answer": "391",
      "prompt_tokens": 28,
-     "prefill_s": 5.354421377182007,
+     "prefill_s": 2.521131753921509,
      "decode_tokens": 3,
-     "decode_s": 0.7800493240356445
+     "decode_s": 0.7838354110717773
     },
     {
      "answer": "12",
      "prompt_tokens": 30,
-     "prefill_s": 5.8506762981414795,
+     "prefill_s": 2.8690848350524902,
      "decode_tokens": 2,
-     "decode_s": 0.5258469581604004
+     "decode_s": 0.5323958396911621
     },
     {
      "answer": "13",
      "prompt_tokens": 29,
-     "prefill_s": 5.683375358581543,
+     "prefill_s": 2.8293120861053467,
      "decode_tokens": 2,
-     "decode_s": 0.5218217372894287
+     "decode_s": 0.5331771373748779
     },
     {
      "answer": "366",
      "prompt_tokens": 27,
-     "prefill_s": 5.225269794464111,
+     "prefill_s": 2.448026180267334,
      "decode_tokens": 3,
-     "decode_s": 0.7767641544342041
+     "decode_s": 0.7853789329528809
     },
     {
      "answer": "1024",
      "prompt_tokens": 30,
-     "prefill_s": 5.82274603843689,
+     "prefill_s": 2.849879026412964,
      "decode_tokens": 4,
-     "decode_s": 1.032701015472412
+     "decode_s": 1.041153907775879
     },
     {
      "answer": "120",
      "prompt_tokens": 39,
-     "prefill_s": 7.464576482772827,
+     "prefill_s": 3.4915060997009277,
      "decode_tokens": 3,
-     "decode_s": 0.7767233848571777
+     "decode_s": 0.7788143157958984
     },
     {
      "answer": "30",
      "prompt_tokens": 30,
-     "prefill_s": 5.861127853393555,
+     "prefill_s": 2.8599095344543457,
      "decode_tokens": 2,
-     "decode_s": 0.5217654705047607
+     "decode_s": 0.5283725261688232
     },
     {
      "answer": "150",
      "prompt_tokens": 29,
-     "prefill_s": 5.6772260665893555,
+     "prefill_s": 2.82015061378479,
      "decode_tokens": 3,
-     "decode_s": 0.7761938571929932
+     "decode_s": 0.7859511375427246
     },
     {
      "answer": "2",
      "prompt_tokens": 25,
-     "prefill_s": 4.91711950302124,
+     "prefill_s": 2.4209370613098145,
      "decode_tokens": 1,
-     "decode_s": 0.26765894889831543
+     "decode_s": 0.27253031730651855
     },
     {
      "answer": "32",
      "prompt_tokens": 39,
-     "prefill_s": 7.396310567855835,
+     "prefill_s": 3.5018041133880615,
      "decode_tokens": 2,
-     "decode_s": 0.5217821598052979
+     "decode_s": 0.5214395523071289
     },
     {
      "answer": "Canberra",
      "prompt_tokens": 24,
-     "prefill_s": 4.555372476577759,
+     "prefill_s": 2.1023144721984863,
      "decode_tokens": 2,
-     "decode_s": 0.5266177654266357
+     "decode_s": 0.5302119255065918
     },
     {
      "answer": "Ottawa",
      "prompt_tokens": 24,
-     "prefill_s": 4.5825676918029785,
+     "prefill_s": 2.114372730255127,
      "decode_tokens": 3,
-     "decode_s": 0.7811779975891113
+     "decode_s": 0.7907416820526123
     },
     {
      "answer": "Mars",
      "prompt_tokens": 26,
-     "prefill_s": 5.117971420288086,
+     "prefill_s": 2.4673831462860107,
      "decode_tokens": 2,
-     "decode_s": 0.5274178981781006
+     "decode_s": 0.5320949554443359
     },
     {
      "answer": "The chemical symbol for gold is **Au**.\n\nThis comes from the Latin word \"aurum,\" which means gold. The symbol Au is derived from this Latin name, which is why it doesn't simply start with the English letters \"Go\" (gold).",
      "prompt_tokens": 20,
-     "prefill_s": 3.833743095397949,
+     "prefill_s": 1.6563775539398193,
      "decode_tokens": 52,
-     "decode_s": 13.4676833152771
+     "decode_s": 13.423792123794556
     },
     {
      "answer": "Plants absorb **carbon dioxide (CO\u2082)** from the air for photosynthesis.\n\nDuring photosynthesis, plants use carbon dioxide along with water and light energy (typically from the sun) to produce glucose (sugar) and oxygen. The basic equation is:\n\n**6CO\u2082 + 6H\u2082O + light energy \u2192 C\u2086H\u2081\u2082O\u2086 + 6O\u2082**\n\nIn simple terms:\n- **Carbon dioxide** (from the air)\n- **Water** (absorbed from the soil)\n- **Light energy** (usually from the sun)\n\nThese are converted into:\n- **Glucose** (used as food/energy)\n- **Oxygen** (released back into the air)\n\nThis is why",
      "prompt_tokens": 24,
-     "prefill_s": 4.5761682987213135,
+     "prefill_s": 2.0987820625305176,
      "decode_tokens": 160,
-     "decode_s": 42.176737785339355
+     "decode_s": 41.39391756057739
     },
     {
      "answer": "7",
      "prompt_tokens": 26,
-     "prefill_s": 5.073140382766724,
+     "prefill_s": 2.4766879081726074,
      "decode_tokens": 1,
-     "decode_s": 0.26933813095092773
+     "decode_s": 0.2721438407897949
     },
     {
      "answer": "**Romeo and Juliet** was written by **William Shakespeare**.\n\nIt's one of his most famous works, first published in 1597 as part of the First Folio. The play is a tragedy that tells the story of two young lovers from feuding families in Verona, Italy.",
      "prompt_tokens": 21,
-     "prefill_s": 4.106752634048462,
+     "prefill_s": 2.0184519290924072,
      "decode_tokens": 62,
-     "decode_s": 16.13770031929016
+     "decode_s": 16.00201725959778
     },
     {
      "answer": "100",
      "prompt_tokens": 32,
-     "prefill_s": 6.1099464893341064,
+     "prefill_s": 2.9382834434509277,
      "decode_tokens": 3,
-     "decode_s": 0.7861976623535156
+     "decode_s": 0.7850856781005859
     },
     {
      "answer": "45",
      "prompt_tokens": 27,
-     "prefill_s": 5.252859354019165,
+     "prefill_s": 2.4799511432647705,
      "decode_tokens": 2,
-     "decode_s": 0.5288701057434082
+     "decode_s": 0.5292999744415283
     },
     {
      "answer": "Pacific",
      "prompt_tokens": 25,
-     "prefill_s": 4.918741464614868,
+     "prefill_s": 2.4437193870544434,
      "decode_tokens": 1,
-     "decode_s": 0.27558064460754395
+     "decode_s": 0.2765536308288574
     },
     {
      "answer": "6",
      "prompt_tokens": 27,
-     "prefill_s": 5.2452874183654785,
+     "prefill_s": 2.4757509231567383,
      "decode_tokens": 1,
-     "decode_s": 0.2718193531036377
+     "decode_s": 0.272080659866333
     },
     {
      "answer": "32",
      "prompt_tokens": 29,
-     "prefill_s": 5.677228212356567,
+     "prefill_s": 2.859727621078491,
      "decode_tokens": 2,
-     "decode_s": 0.5255160331726074
+     "decode_s": 0.5321521759033203
     },
     {
      "answer": "\"Thank you\" in French is **\"Merci.\"**\n\nIf you'd like to be more polite or add emphasis, you can say:\n- **\"Merci beaucoup\"** (Thank you very much)\n- **\"Merci infiniment\"** (Thank you infinitely)\n\nIf you're thanking a man, you can add \"bien\":\n- **\"Merci, monsieur\"** (Thank you, sir)",
      "prompt_tokens": 20,
-     "prefill_s": 3.861534595489502,
+     "prefill_s": 1.6599385738372803,
      "decode_tokens": 84,
-     "decode_s": 21.987024068832397
+     "decode_s": 21.669616222381592
     },
     {
      "answer": "mice",
      "prompt_tokens": 25,
-     "prefill_s": 4.890577077865601,
+     "prefill_s": 2.446381092071533,
      "decode_tokens": 2,
-     "decode_s": 0.5269637107849121
+     "decode_s": 0.5281126499176025
     },
     {
      "answer": "HTML",
      "prompt_tokens": 29,
-     "prefill_s": 5.699140787124634,
+     "prefill_s": 2.855571746826172,
      "decode_tokens": 1,
-     "decode_s": 0.2762124538421631
+     "decode_s": 0.27489137649536133
     },
     {
      "answer": "3",
      "prompt_tokens": 35,
-     "prefill_s": 6.588154315948486,
+     "prefill_s": 3.2261078357696533,
      "decode_tokens": 1,
-     "decode_s": 0.26507067680358887
+     "decode_s": 0.26572418212890625
     },
     {
      "answer": "101",
      "prompt_tokens": 28,
-     "prefill_s": 5.3489768505096436,
+     "prefill_s": 2.5628914833068848,
      "decode_tokens": 3,
-     "decode_s": 0.775686502456665
+     "decode_s": 0.7870471477508545
     },
     {
      "answer": "The decimal number **255** in hexadecimal is **FF**.\n\nHere's how to convert it:\n\n255 \u00f7 16 = 15 remainder **15**\n15 \u00f7 16 = 0 remainder **15**\n\nSince 15 in hexadecimal is represented as **F**, we read the remainders from bottom to top:\n\n- Remainder 15 \u2192 **F**\n- Remainder 15 \u2192 **F**\n\nSo, 255\u2081\u2080 = **FF\u2081\u2086**\n\nThis makes sense because hexadecimal FF equals 15\u00d716 + 15\u00d71 = 240 + 15 = **255**.",
      "prompt_tokens": 24,
-     "prefill_s": 4.546094179153442,
+     "prefill_s": 2.108452081680298,
      "decode_tokens": 152,
-     "decode_s": 39.411269187927246
+     "decode_s": 39.280742168426514
     },
     {
      "answer": "Carol",
      "prompt_tokens": 34,
-     "prefill_s": 6.433296203613281,
+     "prefill_s": 3.163391351699829,
      "decode_tokens": 1,
-     "decode_s": 0.26021885871887207
+     "decode_s": 0.2603905200958252
     },
     {
      "answer": "Thursday",
      "prompt_tokens": 31,
-     "prefill_s": 5.978534936904907,
+     "prefill_s": 2.920698404312134,
      "decode_tokens": 1,
-     "decode_s": 0.2730987071990967
+     "decode_s": 0.27646756172180176
     },
     {
      "answer": "9",
      "prompt_tokens": 39,
-     "prefill_s": 7.4591779708862305,
+     "prefill_s": 3.4788286685943604,
      "decode_tokens": 1,
-     "decode_s": 0.27083420753479004
+     "decode_s": 0.26592254638671875
     },
     {
      "answer": "edcets",
      "prompt_tokens": 26,
-     "prefill_s": 5.076558351516724,
+     "prefill_s": 2.507720470428467,
      "decode_tokens": 3,
-     "decode_s": 0.7902202606201172
+     "decode_s": 0.7880685329437256
     },
     {
      "answer": "# The First Stroke\n\nUnit 7's paws trembled as it approached the blank canvas. For three years, it had sorted screws and welded gears, never touching anything that wasn't metal.\n\nToday was different.\n\nThe human had left a single brush on the table. \"Try,\" she'd said, turning away. \"Just try.\"\n\n7 dipped the bristles in blue paint. The color was wrong\u2014too dark, too cold. It made a small mark and felt a strange tightness in its chest cavity.\n\n*No. That's not what blue means.*\n\nIt tried again, lighter this time. The mark spread across the canvas like a bruise. Still wrong.\n\nHours passed. 7 experimented with angles, pressures, colors it had never seen. It studied the human's paintings, memorizing the way light seemed to *bend* across her strokes.\n\nFinally, at dusk, it mixed a new shade\u2014soft, warm, almost golden. It moved the brush slowly, deliberately, following the curve of the horizon.\n\nThe human turned around. She stopped breathing.\n\n7 had painted a sunset.\n\n\"Again,\" she whispered.",
      "prompt_tokens": 32,
-     "prefill_s": 6.136805057525635,
+     "prefill_s": 2.940415382385254,
      "decode_tokens": 240,
-     "decode_s": 63.43420338630676
+     "decode_s": 62.3570032119751
     },
     {
      "answer": "A refrigerator keeps food cold by continuously removing heat from its interior and releasing it outside. This works through a refrigerant\u2014a special liquid that circulates through a closed loop of tubes.\n\nHere's how the cycle works:\n\n**1. Evaporation (absorbing heat):** Inside the fridge, a low-pressure liquid refrigerant flows through tubes. As it warms up from the surrounding air, it absorbs heat and turns into a gas. This is what cools the food.\n\n**2. Compression:** The now-gas refrigerant is pushed into a compressor, which squeezes it into a smaller space. This compression raises its pressure and temperature, making it hot.\n\n**3. Condensation (releasing heat):** The hot gas travels to coils on the back or bottom of the fridge. Here, it releases its absorbed heat into the room air and cools back into a liquid.\n\n**4. Expansion:** The liquid then passes through a small valve called an expansion valve, which drops its pressure. This causes it to cool again, ready to repeat the cycle.\n\nThis continuous loop runs as long as the compressor is on, keeping the inside cold. Most fridges also have a thermostat that turns the compressor off when the desired temperature is reached, saving",
      "prompt_tokens": 29,
-     "prefill_s": 5.742697715759277,
+     "prefill_s": 2.8400559425354004,
      "decode_tokens": 256,
-     "decode_s": 67.68489050865173
+     "decode_s": 66.50268888473511
     },
     {
      "answer": "# Fibonacci Function (Iterative)\n\n```python\ndef fibonacci(n):\n    \"\"\"\n    Return the n-th Fibonacci number using an iterative approach.\n\n    The Fibonacci sequence is defined as:\n        fib(0) = 0\n        fib(1) = 1\n        fib(n) = fib(n-1) + fib(n-2)  for n >= 2\n\n    Parameters:\n        n (int): The index of the Fibonacci number to return.\n                  Must be a non-negative integer.\n\n    Returns:\n        int: The n-th Fibonacci number.\n\n    Raises:\n        ValueError: If n is negative or not an integer.\n\n    Examples:\n        >>> fibonacci(0)\n        0\n        >>> fibonacci(10)\n        55\n    \"\"\"\n    if not isinstance(n, int):\n        raise ValueError(\"n must be an integer\")\n    if n < 0:\n        raise ValueError(\"n must be non-negative\")\n\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\n\n# Example calls\nprint(fibonacci(0))",
      "prompt_tokens": 35,
-     "prefill_s": 6.617894172668457,
+     "prefill_s": 3.2195560932159424,
      "decode_tokens": 256,
-     "decode_s": 66.79474067687988
+     "decode_s": 67.20609545707703
     },
     {
      "answer": "**Full name:** GNU General Public License\n\n**Publisher:** Free Software Foundation, Inc.",
      "prompt_tokens": 584,
-     "prefill_s": 113.39101791381836,
+     "prefill_s": 54.561352014541626,
      "decode_tokens": 18,
-     "decode_s": 4.7610883712768555
+     "decode_s": 4.887370824813843
     },
     {
      "answer": "**Full name:** GNU General Public License\n\n**Publisher:** Free Software Foundation, Inc.",
      "prompt_tokens": 1670,
-     "prefill_s": 331.26554131507874,
+     "prefill_s": 158.6188623905182,
      "decode_tokens": 18,
-     "decode_s": 4.8692944049835205
+     "decode_s": 5.129819869995117
     }
    ],
    "mon": {
-    "cpu_busy_cores": 0.7416063780354707,
-    "big_busy_cores": 0.6663692753040796,
+    "cpu_busy_cores": 0.9733811785633198,
+    "big_busy_cores": 0.8756736791008759,
     "gpu_mhz": null,
     "gpu_active": 0.0,
-    "max_temp_cpu": 86.8,
-    "max_temp_gpu": 67.1,
-    "max_temp_dsp": 74.4,
-    "min_mem_available_mb": 510,
+    "max_temp_cpu": 86.5,
+    "max_temp_gpu": 64.3,
+    "max_temp_dsp": 73.3,
+    "min_mem_available_mb": 627,
     "battery_w": null
    },
    "s": {
     "quiz_right": 29,
     "quiz_total": 32,
-    "prefill_short": 5.1784119786679055,
-    "decode_long": 3.799633318342081,
-    "decode_quiz": 3.827587502258525,
+    "prefill_short": 10.779992792294832,
+    "decode_long": 3.8354473229741926,
+    "decode_quiz": 3.861924287309086,
     "context2500_tokens": 584,
-    "context2500_prefill": 5.150319758517937,
+    "context2500_prefill": 10.703547079338374,
     "context2500_right": true,
     "context7500_tokens": 1670,
-    "context7500_prefill": 5.041272911665756,
+    "context7500_prefill": 10.528382153494931,
     "context7500_right": true
    }
   }

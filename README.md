@@ -697,6 +697,7 @@ cdsp-qwen chat                     # chat (-m Qwen3-4B, -t think first, -g greed
 cdsp-qwen chat 'Why is the sky blue?'
 cdsp-qwen list                     # converted models in ~/models/*-cdsp
 cdsp-qwen ppl -m Qwen3-1.7B        # perplexity over a short text: a quick correctness check
+cdsp-qwen bench -m Qwen3-1.7B      # prompt and generation speed, with a breakdown (-n prompt tokens)
 ```
 
 - **Models:** dense Qwen3.5 (`Qwen3_5ForConditionalGeneration`, text only: the Gated
@@ -716,10 +717,10 @@ cdsp-qwen ppl -m Qwen3-1.7B        # perplexity over a short text: a quick corre
 | Model | File | Generation | Prompt | Perplexity (`ppl`) |
 |---|---|---|---|---|
 | Qwen3-0.6B | 0.30 GB | 46 tok/s | about 130 tok/s | 8.5 |
-| Qwen3-1.7B | 0.85 GB | 19–20 tok/s | about 45 tok/s | 7.3 |
-| Qwen3-4B | 2.00 GB | 8.5 tok/s | about 13 tok/s | 5.8 |
-| Qwen3.5-4B | 2.10 GB | 7.5 tok/s | about 13 tok/s | 4.0 |
-| Ornith-1.5-9B (Qwen3.5-9B, two DSP processes) | 4.46 GB | 3.8 tok/s | about 5 tok/s | 4.0 |
+| Qwen3-1.7B | 0.85 GB | 19–20 tok/s | about 57 tok/s | 7.3 |
+| Qwen3-4B | 2.00 GB | 8.5 tok/s | about 20 tok/s | 5.8 |
+| Qwen3.5-4B | 2.10 GB | 7.5 tok/s | about 20 tok/s | 4.0 |
+| Ornith-1.5-9B (Qwen3.5-9B, two DSP processes) | 4.46 GB | 3.8 tok/s | about 11 tok/s | 4.0 |
 
 For comparison: Qwen3.5-2B on the GPU (MNN) generates 12 tok/s.
 
@@ -741,8 +742,16 @@ For comparison: Qwen3.5-2B on the GPU (MNN) generates 12 tok/s.
 - The CPU waits by spinning on the mailbox: when it sleeps, the governor lowers that core's
   clock and attention becomes four times slower. The container runs on the big cores
   (`CDSP_QWEN_CPUS`, default `4-7`).
-- Four DSP threads read the prompt (compute-bound: about 110 GMAC/s); two generate
-  (bandwidth-bound).
+- Four DSP threads read the prompt (compute-bound: 100–130 GMAC/s); two generate
+  (bandwidth-bound). The prompt goes 32 tokens per product. The kernel reads the
+  activations with scalar loads, which go through the small L1 cache. Once the activations
+  of 32 tokens no longer fit (K of 4096 and more: every 9B matrix), the plain loop order fell
+  to 25–60 GMAC/s. For several tokens with a long K, the kernel therefore takes groups of
+  4 tokens, and each tile's K in pieces of 1024. It prefetches the next piece's activations
+  with its weights (`l2fetch`), and keeps the partial sums in the output. The order of the
+  additions is the same, so the results are too. This doubled the prompt speed of the 4B and
+  9B models (`CDSP_LLM_SEG` and `CDSP_LLM_MG` change the piece and group sizes; 0 turns it
+  off).
 
 **Limits:**
 
@@ -805,17 +814,19 @@ Ornith-1.5-9B, the biggest model that fits ([full results](tools/llm-compare/res
 
 | Ornith-1.5-9B | DSP (cdsp-qwen) | GPU (MNN OpenCL) | CPU (MNN, 4 big cores) |
 |---|---|---|---|
-| load time | 6.8 s | 45 s | 34 s |
+| load time | 7.5 s | 45 s | 34 s |
 | quiz: right answers | 29 / 32 | 29 / 32 | 30 / 32 |
 | question about a long text (584 and 1670 tokens) | right, right | right, wrong | right, right |
-| prompt speed, short / 584 / 1670 tokens (tok/s) | 5.2 / 5.2 / 5.0 | 7.6 / 17 / 21 | 14 / 14 / 14 |
+| prompt speed, short / 584 / 1670 tokens (tok/s) | 11 / 11 / 10.5 | 7.6 / 17 / 21 | 14 / 14 / 14 |
 | generation speed (tok/s) | 3.8 | 3.7 | 4.7 |
-| CPU: busy cores, average (of 8) | 0.7 | 0.7 | 3.7 |
-| lowest available memory | 510 MB | 0 (swapping) | 0 (swapping) |
+| CPU: busy cores, average (of 8) | 1.0 | 0.7 | 3.7 |
+| lowest available memory | 630 MB | 0 (swapping) | 0 (swapping) |
 
 - On the DSP the 9B generates as fast as on the GPU, leaves the GPU and three quarters of the
   CPU free, and needs less memory than MNN (the converted model is locked in RAM, 4.46 GB).
-- Reading prompts is the DSP's weak side here: about 5 tok/s, so a long prompt takes minutes.
+- Reading prompts is the DSP's weak side: about 11 tok/s, against 14 on the CPU and up to 21
+  on the GPU (it was 5 before the kernel kept long rows of activations in its cache; see
+  "How it works").
 
 ## Home automation: Frigate with YOLO on the GPU
 

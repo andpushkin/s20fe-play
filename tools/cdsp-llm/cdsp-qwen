@@ -17,6 +17,8 @@
                               as JSON lines with token counts and timings (for tests)
   cdsp-qwen list              converted models
   cdsp-qwen ppl [-m NAME] [FILE]   perplexity over a text (a quick correctness check)
+  cdsp-qwen bench [-m NAME] [-n PROMPT] [-g GEN]
+                              speed of reading a prompt and of generating, with a breakdown
 
 Every matrix multiplication runs on the DSP with 4-bit weights; the CPU does the rest on one
 or two cores. Supported: dense Qwen models: Qwen3.5 (text only: e.g. Qwen3.5-0.8B, -2B,
@@ -75,11 +77,11 @@ def host_main(argv):
         args.append("-it")
     else:
         args.append("-i")
-    for e in ("HF_TOKEN", "CDSP_LLM_CPU", "CDSP_LLM_LANES", "CDSP_LLM_THREADS", "CDSP_LLM_PROCS", "CDSP_LLM_RPC", "CDSP_LLM_SPLIT", "CDSP_LLM_STATS", "HF_ENDPOINT"):
+    for e in ("HF_TOKEN", "CDSP_LLM_CPU", "CDSP_LLM_LANES", "CDSP_LLM_THREADS", "CDSP_LLM_PROCS", "CDSP_LLM_RPC", "CDSP_LLM_SPLIT", "CDSP_LLM_STATS", "CDSP_LLM_SEG", "CDSP_LLM_MG", "HF_ENDPOINT"):
         if os.environ.get(e):
             args += ["-e", f"{e}={os.environ[e]}"]
     cmd = argv[0] if argv else "get"
-    if cmd in ("chat", "ppl", "batch"):
+    if cmd in ("chat", "ppl", "batch", "bench"):
         lib = os.environ.get("CDSP_LLM_LIB") or next(
             (d for d in (HERE, "/usr/lib/s20fe-cdsp") if os.path.exists(os.path.join(d, "libcdsp_llm.so"))), None)
         if not lib:
@@ -692,6 +694,32 @@ def ppl(argv):
           f"attention {st[3] / n * 1e3:.1f} ms (prep {st[6] / n * 1e3:.1f}), scaling {st[5] / n * 1e3:.1f} ms, forward {st[4] / n * 1e3:.1f} ms, total {dt / n * 1e3:.1f} ms")
 
 
+def bench(argv):
+    import argparse
+    import time
+    ap = argparse.ArgumentParser(prog="cdsp-qwen bench")
+    ap.add_argument("-m", "--model")
+    ap.add_argument("-n", type=int, default=512, help="prompt tokens")
+    ap.add_argument("-g", type=int, default=16, help="tokens to generate")
+    a = ap.parse_args(argv)
+    m = Model(pick_model(a.model), 4096)
+    rng = m.np.random.default_rng(1)
+    toks = [int(t) for t in rng.integers(1000, 30000, a.n + a.g)]
+
+    def phase(name, run, n):
+        s0, t0 = m.stats(), time.time()
+        run()
+        dt, s1 = time.time() - t0, m.stats()
+        d = [y - x for x, y in zip(s0, s1)]
+        other = dt - d[0] - d[3]
+        print(f"{name}: {n} tokens in {dt:.2f} s = {n / dt:.1f} tok/s; per token: matmul calls {d[0] / n * 1e3:.1f} ms "
+              f"(DSP busy {d[1] / n * 1e3:.1f} ms, {d[2] / n:.1f} calls, CPU scaling {d[5] / n * 1e3:.1f} ms), "
+              f"attention {d[3] / n * 1e3:.1f} ms (prep {d[6] / n * 1e3:.1f}), the rest {other / n * 1e3:.1f} ms")
+
+    phase("prompt", lambda: m.feed(toks[:a.n]), a.n)
+    phase("generation", lambda: [m.feed([t]) for t in toks[a.n:]], a.g)
+
+
 def container_main(argv):
     cmd = argv[0] if argv else "get"
     if cmd == "get" or "/" in cmd:
@@ -703,6 +731,8 @@ def container_main(argv):
         chat(argv[1:])
     elif cmd == "ppl":
         ppl(argv[1:])
+    elif cmd == "bench":
+        bench(argv[1:])
     elif cmd == "batch":
         batch(argv[1:])
     elif cmd == "list":

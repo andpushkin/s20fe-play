@@ -57,14 +57,18 @@ static inline void l2fetch(const void *p, uint32_t stride, uint32_t width, uint3
 	__asm__ volatile("l2fetch(%0,%1)" :: "r"(p), "r"(r));
 }
 
-/* One tile (32 rows) times M tokens (M = 1..4, a constant after inlining). */
+/* One tile (32 rows) times M tokens (M = 1..4, a constant after inlining), over nbp block
+ * pairs; first = 0 continues from the partial sums in out (a later piece of K). */
 static inline __attribute__((always_inline)) void
 tile_mm(const HV *w, uint32_t nbp, const uint32_t *x, uint32_t kw, const int32_t *x8,
-        const int32_t *tau, uint32_t nblk, const int M, int32_t *out)
+        const int32_t *tau, uint32_t nblk, const int M, int32_t *out, int first)
 {
 	const HV m0f = B(V6_lvsplatb)(0x0f);
 	HV acc[4];
-	for (int m = 0; m < M; m++) acc[m] = B(V6_vd0)();
+	for (int m = 0; m < M; m++) {
+		if (first) acc[m] = B(V6_vd0)();
+		else memcpy(&acc[m], out + m * 32, 128);
+	}
 	for (uint32_t bp = 0; bp < nbp; bp++, w += VEC_PER_PAIR) {
 		const HV sc = w[16], sc_hi = B(V6_vlsrw)(sc, 16);
 		for (int h = 0; h < 2; h++) {
@@ -95,30 +99,74 @@ struct mm_args {
 	uint32_t nblk;     /* K / 64 */
 	uint32_t m;        /* tokens */
 	uint32_t t0, t1;   /* tiles to compute: [t0, t1) */
-	uint32_t pad[3];
+	uint32_t seg, mg;  /* seg > 0: K in pieces of seg block pairs, tokens in groups of mg */
+	uint32_t pad;
 };
+
+/* tokens m0.. of one tile, pairs [s, s + sp) */
+static inline void tile_tokens(const HV *w, uint32_t sp, uint32_t s, const struct mm_args *a, const int8_t *xq,
+                               const int32_t *x8, const int32_t *tau, int32_t *yt, int first)
+{
+	const uint32_t kw = a->nblk * 16;
+	for (uint32_t m0 = 0; m0 < a->m; m0 += 4) {
+		const uint32_t *x = (const uint32_t *)(xq + (size_t)m0 * a->nblk * 64) + 32 * s;
+		const int32_t *x8m = x8 + m0 * a->nblk + 2 * s, *taum = tau + m0 * a->nblk + 2 * s;
+		int32_t *o = yt + m0 * 32;
+		switch (a->m - m0 >= 4 ? 4 : a->m - m0) {
+		case 4: tile_mm(w, sp, x, kw, x8m, taum, a->nblk, 4, o, first); break;
+		case 3: tile_mm(w, sp, x, kw, x8m, taum, a->nblk, 3, o, first); break;
+		case 2: tile_mm(w, sp, x, kw, x8m, taum, a->nblk, 2, o, first); break;
+		default: tile_mm(w, sp, x, kw, x8m, taum, a->nblk, 1, o, first); break;
+		}
+	}
+}
 
 /* y[(t - t0)][m][32] for tiles t0..t1 */
 static void matmul(const struct mm_args *a, const int8_t *xq, const int32_t *aux, int32_t *y)
 {
-	const uint32_t nbp = a->nblk / 2, kw = a->nblk * 16, tile_vecs = nbp * VEC_PER_PAIR;
+	const uint32_t nbp = a->nblk / 2, tile_vecs = nbp * VEC_PER_PAIR;
 	const int32_t *x8 = aux, *tau = aux + a->m * a->nblk;
 	const HV *w = (const HV *)(uintptr_t)a->wva + (size_t)a->t0 * tile_vecs;
+	if (a->seg) {
+		/* Several tokens times a long K. Read in the usual order, the activations of all
+		 * tokens (scalar loads) are fetched again for every tile, and they and the tiles no
+		 * longer fit the caches. Instead: groups of mg tokens; for each tile, K in pieces of
+		 * seg block pairs, and the activations of the next piece are prefetched with the
+		 * weights (the partial sums wait in y; the order of additions is unchanged). */
+		const uint32_t mg = a->mg ? a->mg : a->m, seg = a->seg < nbp ? a->seg : nbp;
+		const uint32_t xrow = a->nblk * 64;
+		for (uint32_t g0 = 0; g0 < a->m; g0 += mg) {
+			const uint32_t g1 = g0 + mg < a->m ? g0 + mg : a->m;
+			struct mm_args ag = *a;
+			ag.m = g1 - g0;
+			const int8_t *xg = xq + (size_t)g0 * xrow;
+			const int32_t *x8g = x8 + g0 * a->nblk, *taug = tau + g0 * a->nblk;
+			for (uint32_t t = a->t0; t < a->t1; t++) {
+				const HV *wt = (const HV *)(uintptr_t)a->wva + (size_t)t * tile_vecs;
+				int32_t *yt = y + (size_t)(t - a->t0) * a->m * 32 + g0 * 32;
+				for (uint32_t s = 0; s < nbp; s += seg) {
+					const uint32_t sp = nbp - s < seg ? nbp - s : seg;
+					if (s + sp < nbp) {          /* the next piece of this tile */
+						const uint32_t ns = nbp - s - sp < seg ? nbp - s - sp : seg;
+						l2fetch(wt + (s + sp) * VEC_PER_PAIR, ns * VEC_PER_PAIR * 128, ns * VEC_PER_PAIR * 128, 1);
+						l2fetch(xg + (s + sp) * 128, xrow, ns * 128, ag.m);
+					} else if (t + 1 < a->t1) {  /* the first piece of the next tile */
+						l2fetch(wt + tile_vecs, seg * VEC_PER_PAIR * 128, seg * VEC_PER_PAIR * 128, 1);
+						l2fetch(xg, xrow, seg * 128, ag.m);
+					} else if (g1 < a->m) {      /* the next group's first tile */
+						l2fetch((const HV *)(uintptr_t)a->wva + (size_t)a->t0 * tile_vecs, seg * VEC_PER_PAIR * 128, seg * VEC_PER_PAIR * 128, 1);
+						l2fetch(xq + (size_t)g1 * xrow, xrow, seg * 128, (a->m - g1 < mg ? a->m - g1 : mg));
+					}
+					tile_tokens(wt + s * VEC_PER_PAIR, sp, s, &ag, xg, x8g, taug, yt, s == 0);
+				}
+			}
+		}
+		return;
+	}
 	for (uint32_t t = a->t0; t < a->t1; t++, w += tile_vecs) {
 		if (t + 1 < a->t1)   /* the whole next tile, while this one computes */
 			l2fetch(w + tile_vecs, VEC_PER_PAIR * 128, VEC_PER_PAIR * 128, nbp);
-		int32_t *yt = y + (size_t)(t - a->t0) * a->m * 32;
-		for (uint32_t m0 = 0; m0 < a->m; m0 += 4) {
-			const uint32_t *x = (const uint32_t *)(xq + (size_t)m0 * a->nblk * 64);
-			const int32_t *x8m = x8 + m0 * a->nblk, *taum = tau + m0 * a->nblk;
-			int32_t *o = yt + m0 * 32;
-			switch (a->m - m0 >= 4 ? 4 : a->m - m0) {
-			case 4: tile_mm(w, nbp, x, kw, x8m, taum, a->nblk, 4, o); break;
-			case 3: tile_mm(w, nbp, x, kw, x8m, taum, a->nblk, 3, o); break;
-			case 2: tile_mm(w, nbp, x, kw, x8m, taum, a->nblk, 2, o); break;
-			default: tile_mm(w, nbp, x, kw, x8m, taum, a->nblk, 1, o); break;
-			}
-		}
+		tile_tokens(w, nbp, 0, a, xq, x8, tau, y + (size_t)(t - a->t0) * a->m * 32, 1);
 	}
 }
 

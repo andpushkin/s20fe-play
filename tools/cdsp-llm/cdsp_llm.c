@@ -39,7 +39,7 @@ static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
 
 /* ---------------- DSP session ---------------- */
 
-struct mm_args { uint32_t wva, nblk, m, t0, t1, pad[3]; };
+struct mm_args { uint32_t wva, nblk, m, t0, t1, seg, mg, pad; };   /* seg, tb: see the DSP kernel */
 
 static remote_handle64 dsp_h;
 static int use_cpu;
@@ -393,15 +393,23 @@ static int qmat_mul(struct engine *E, const struct qmat *w, int M, const float *
 	int r = 0;
 	quant_act(M, w->k, x, E->xq, E->aux, E->T);
 	if (E->mode == MODE_CPU) {
-		struct mm_args a = { 0, w->nblk, (uint32_t)M, 0, w->ntiles, {0} };
+		struct mm_args a = { 0, w->nblk, (uint32_t)M, 0, w->ntiles, 0, 0, 0 };
 		cpu_matmul(w, &a, E->xq, E->aux, E->y);
 		E->st.calls++;
 	} else if (E->mode == MODE_RPC) {
-		struct mm_args a = { w->va, w->nblk, (uint32_t)M, 0, w->ntiles, {0} };
+		struct mm_args a = { w->va, w->nblk, (uint32_t)M, 0, w->ntiles, 0, 0, 0 };
 		r = rpc_matmul(E, &a, &busy);
 		E->st.calls++;
 	} else {
 		struct mm_args jobs[8]; int lane[8], nj = 0;
+		/* activations that do not fit the DSP's L1 cache: K in pieces (DSP kernel) */
+		static int seg_env = -1, mg_env = 0;
+		if (seg_env < 0) {
+			const char *e1 = getenv("CDSP_LLM_SEG"), *e2 = getenv("CDSP_LLM_MG");
+			seg_env = e1 && *e1 ? atoi(e1) : 8; mg_env = e2 && *e2 ? atoi(e2) : 4;
+		}
+		const uint32_t seg = M > 1 && (size_t)(M < 4 ? M : 4) * w->k > 8192 && seg_env > 0 && (uint32_t)seg_env < w->nblk / 2 ? seg_env : 0;
+		const uint32_t mgk = seg ? mg_env : 0;
 		const uint32_t tb = (w->nblk / 2) * PAIR_BYTES;
 		/* spread tiles t0..t1 (at DSP address wva for tile 0) over lanes l0..l0+n-1 */
 		#define SPREAD(l0, n, t0_, t1_, wva) do { \
@@ -409,7 +417,7 @@ static int qmat_mul(struct engine *E, const struct qmat *w, int M, const float *
 			for (int i_ = 0; i_ < (n); i_++) { \
 				uint32_t a0_ = (t0_) + i_ * per_, a1_ = a0_ + per_ > (t1_) ? (t1_) : a0_ + per_; \
 				if (a0_ >= a1_) continue; \
-				jobs[nj] = (struct mm_args){ (wva), w->nblk, (uint32_t)M, a0_, a1_, {0} }; lane[nj++] = (l0) + i_; \
+				jobs[nj] = (struct mm_args){ (wva), w->nblk, (uint32_t)M, a0_, a1_, seg, mgk, 0 }; lane[nj++] = (l0) + i_; \
 			} } while (0)
 		if (w->split < w->ntiles && E->nl > E->nla) {
 			/* two DSP processes: each computes its own rows (the helper's address for tile 0 may wrap) */
@@ -1240,7 +1248,7 @@ int main(int argc, char **argv)
 	if (r) { fprintf(stderr, "matmul failed: 0x%x\n", r); return 1; }
 	/* exact check against the CPU integer path */
 	int32_t *yd = malloc((size_t)M * w.ntiles * 128); memcpy(yd, E.y, (size_t)M * w.ntiles * 128);
-	struct mm_args a = { 0, w.nblk, (uint32_t)M, 0, w.ntiles, {0} };
+	struct mm_args a = { 0, w.nblk, (uint32_t)M, 0, w.ntiles, 0, 0, 0 };
 	int32_t *yc = malloc((size_t)M * w.ntiles * 128);
 	cpu_matmul(&w, &a, E.xq, E.aux, yc);
 	long bad = 0; for (size_t i = 0; i < (size_t)M * w.ntiles * 32; i++) { if (yd[i] != yc[i] && bad < 6) printf("  idx %zu lane %zu: dsp %d cpu %d\n", i, i % 32, yd[i], yc[i]); bad += yd[i] != yc[i]; }
