@@ -749,6 +749,45 @@ For comparison: Qwen3.5-2B on the GPU (MNN) generates 12 tok/s.
   for r in /sys/class/remoteproc/*; do [ "$(cat $r/name)" = cdsp ] && echo stop | sudo tee $r/state && echo start | sudo tee $r/state; done
   ```
 
+### DSP vs GPU vs CPU: `llm-compare`
+
+`tools/llm-compare/llm-compare` runs **the same model** (Qwen3-1.7B by default) on the DSP
+(`cdsp-qwen`), the GPU (MNN OpenCL) and the 4 big CPU cores (MNN), and compares speed,
+quality and resources. It downloads missing models (`cdsp-qwen get`, and
+`taobao-mnn/<model>-MNN`, the same base model in MNN's 4-bit format).
+
+```sh
+tools/llm-compare/llm-compare                   # all three, about 25 minutes
+tools/llm-compare/llm-compare --quick -b cdsp,cpu
+tools/llm-compare/llm-compare -m Qwen3-4B -b cdsp,opencl
+```
+
+The tests: 32 quiz questions with one right answer, 3 long answers (generation speed), and
+a question about a long text of about 600 and 1800 tokens (prompt speed and recall). All
+greedy, thinking off. While it runs it samples CPU load, the GPU clock, temperatures, free
+memory and battery power. The results go to `~/llm-compare/<time>/`: `report.md`,
+`answers.md` (every answer side by side) and `results.json`.
+
+Qwen3-1.7B, on the charger:
+
+| Qwen3-1.7B | DSP (cdsp-qwen) | GPU (MNN OpenCL) | CPU (MNN, 4 big cores) |
+|---|---|---|---|
+| load time | 2.3 s | 9.1 s | 5.5 s |
+| quiz: right answers | 30 / 32 | 29 / 32 | 27 / 32 |
+| question about a long text (573 and 1638 tokens) | right | right | right |
+| prompt speed, short / 573 / 1638 tokens (tok/s) | 47 / 36 / 27 | 37 / 51 / 53 | 73 / 74 / 73 |
+| generation speed (tok/s) | 20.1 | 11.9 | 19.1 |
+| CPU: busy cores, average (of 8) | 1.1 | 0.8 | 3.9 |
+| GPU busy | no | 94 % of the time | no |
+| hottest CPU / GPU / DSP sensor | 79 / 56 / 63 °C | 58 / 65 / 55 °C | 87 / 67 / 68 °C |
+
+- The DSP generates as fast as four big CPU cores while using about one, and the phone stays
+  cooler. The GPU is the slowest at generating but leaves the CPU almost free.
+- The CPU reads prompts fastest. The DSP slows down on long prompts, because attention
+  runs on the CPU in one thread.
+- The two 4-bit conversions differ (cdsp-qwen's own vs MNN's HQQ), so the answers are not
+  the same word for word (7 of 32 identical), but the quality is about equal.
+
 ## Home automation: Frigate with YOLO on the GPU
 
 [home-automation/frigate](home-automation/frigate/) runs the [Frigate](https://frigate.video)
@@ -831,6 +870,8 @@ scripts/              build, flash, install and update steps; packages and the a
                       (build-debs, build-apt-repo, install-debs); LLM on the GPU (mnn-build, llm-convert, llm-chat)
 tools/wedge/          tools used to study the crashes when memory runs out
 tools/stress/         stress and heat test runs on the phone, started from the host
+tools/cdsp-llm/       Qwen on the compute DSP: DSP kernel, CPU library, cdsp-qwen
+tools/llm-compare/    the same LLM on the DSP, GPU and CPU: speed, quality, resources
 home-automation/      services that run on the phone in Docker (frigate: cameras + YOLO on the GPU)
 windows/              USB bridge helper for WSL
 ```

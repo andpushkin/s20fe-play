@@ -8,6 +8,10 @@
   cdsp-qwen chat [-m NAME] [-t] [-g] [-n MAX] [PROMPT...]
                               chat (no PROMPT: interactive); -t lets the model think,
                               -g greedy decoding, -n longest answer in tokens
+  cdsp-qwen batch [-m NAME] [-t] [-n MAX] < PROMPTS
+                              one answer per input line (each a new conversation, greedy;
+                              a line may be JSON: {"prompt": ..., "max_tokens": N}),
+                              as JSON lines with token counts and timings (for tests)
   cdsp-qwen list              converted models
   cdsp-qwen ppl [-m NAME] [FILE]   perplexity over a text (a quick correctness check)
 
@@ -70,7 +74,7 @@ def host_main(argv):
         if os.environ.get(e):
             args += ["-e", f"{e}={os.environ[e]}"]
     cmd = argv[0] if argv else "get"
-    if cmd in ("chat", "ppl"):
+    if cmd in ("chat", "ppl", "batch"):
         lib = os.environ.get("CDSP_LLM_LIB") or next(
             (d for d in (HERE, "/usr/lib/s20fe-cdsp") if os.path.exists(os.path.join(d, "libcdsp_llm.so"))), None)
         if not lib:
@@ -319,6 +323,13 @@ class Model:
         self.pos = 0
         self.tokens = []
         self.on_cpu = bool(lib.cl_uses_cpu())
+        import atexit
+        atexit.register(self.close)     # stop the DSP threads before the library goes away
+
+    def close(self):
+        if self.h:
+            self.lib.cl_free(self.h)
+            self.h = None
 
     def feed(self, toks):
         """Append tokens; returns the logits after the last one."""
@@ -445,6 +456,54 @@ def chat(argv):
             break
 
 
+def batch(argv):
+    import argparse
+    import json
+    import time
+    ap = argparse.ArgumentParser(prog="cdsp-qwen batch")
+    ap.add_argument("-m", "--model")
+    ap.add_argument("-t", "--think", action="store_true")
+    ap.add_argument("-n", "--max-tokens", type=int, default=256)
+    ap.add_argument("-c", "--ctx", type=int, default=4096)
+    a = ap.parse_args(argv)
+    from transformers import AutoTokenizer
+    t_load = time.time()
+    m = Model(pick_model(a.model), a.ctx)
+    tok = AutoTokenizer.from_pretrained(m.dir)
+    t_load = time.time() - t_load
+    np = m.np
+    stop = {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")} - {None}
+    print(json.dumps({"load_s": t_load, "backend": "cpu" if m.on_cpu else "cdsp"}), flush=True)
+    for line in sys.stdin:
+        q, mx = line.rstrip("\n"), a.max_tokens
+        if not q.strip():
+            continue
+        if q.startswith("{"):                   # {"prompt": "...", "max_tokens": N}
+            j = json.loads(q)
+            q, mx = j["prompt"], j.get("max_tokens", mx)
+        ids = tok.apply_chat_template([{"role": "user", "content": q}], add_generation_prompt=True,
+                                      enable_thinking=a.think, tokenize=True)
+        if not isinstance(ids, list):
+            ids = ids["input_ids"]
+        m.pos, m.tokens = 0, []                 # a new conversation: nothing reused
+        t0 = time.time()
+        logits = m.feed(list(ids))
+        t1 = time.time()
+        out = []
+        while len(out) < mx:
+            t = int(np.argmax(logits))
+            if t in stop:
+                break
+            out.append(t)
+            if m.pos >= m.ctx - 1:
+                break
+            logits = m.feed([t])
+        t2 = time.time()
+        print(json.dumps({"prompt": q, "answer": tok.decode(out, skip_special_tokens=True),
+                          "prompt_tokens": len(ids), "prefill_s": t1 - t0,
+                          "gen_tokens": len(out), "gen_s": t2 - t1}), flush=True)
+
+
 def ppl(argv):
     import argparse
     import time
@@ -487,6 +546,8 @@ def container_main(argv):
         chat(argv[1:])
     elif cmd == "ppl":
         ppl(argv[1:])
+    elif cmd == "batch":
+        batch(argv[1:])
     elif cmd == "list":
         for d in sorted(os.listdir(MODELS)):
             f = os.path.join(MODELS, d, "model.cdsp")

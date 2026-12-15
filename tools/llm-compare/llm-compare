@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""llm-compare: the same LLM on the phone's compute DSP, GPU and CPU, side by side.
+
+  llm-compare [-m Qwen3-1.7B] [-b cdsp,opencl,cpu] [-o DIR] [--quick]
+  llm-compare --rescore DIR      rebuild the report from DIR/results.json
+
+One base model (Qwen/<name> from Hugging Face), three engines:
+  cdsp    cdsp-qwen: every matrix product on the Hexagon DSP (s20fe-cdsp)
+  opencl  MNN on the Adreno GPU (s20fe-llm), the model from taobao-mnn/<name>-MNN
+  cpu     MNN on the 4 big CPU cores, the same MNN model
+Both conversions are 4-bit with blocks of 64 (MNN keeps its vocabulary projection at 8 bits).
+Missing models are downloaded (cdsp-qwen get; Hugging Face for MNN).
+
+Tests (greedy decoding, thinking off, a new conversation for every prompt):
+  quiz     32 questions with one right answer (arithmetic, facts, code, logic), up to 160
+           tokens each, judged on the start and end of the answer: quality
+  long     3 open answers of up to 256 tokens: generation speed, answers saved for reading
+  context  a question about a long text (about 600 and 1800 tokens): prompt speed and recall
+Measured on the side: load time, CPU load (busy cores), GPU clock, temperatures of the CPU,
+GPU and DSP, free memory, and battery power when the phone runs on its battery.
+
+The results go to DIR (default ~/llm-compare/<time>): report.md (also printed), answers.md
+(every answer side by side) and results.json.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+
+MODELS = os.path.expanduser(os.environ.get("CDSP_QWEN_MODELS", "~/models"))
+MNN = "/usr/lib/s20fe-llm"
+PORT = 8011
+
+QUIZ = [  # (question, regex the answer must match; case-insensitive)
+    ("What is 17 * 23? Answer with the number only.", r"\b391\b"),
+    ("What is 144 divided by 12? Answer with the number only.", r"\b12\b"),
+    ("What is the square root of 169? Answer with the number only.", r"\b13\b"),
+    ("How many days are in a leap year? Answer with the number only.", r"\b366\b"),
+    ("What is 2 to the power of 10? Answer with the number only.", r"\b1,?024\b"),
+    ("A train travels 60 km in 30 minutes. What is its speed in km/h? Answer with the number only.", r"\b120\b"),
+    ("What is 15% of 200? Answer with the number only.", r"\b30\b"),
+    ("How many minutes are in 2.5 hours? Answer with the number only.", r"\b150\b"),
+    ("What is the smallest prime number? Answer with the number only.", r"\b2\b"),
+    ("What is the next number in the sequence 2, 4, 8, 16? Answer with the number only.", r"\b32\b"),
+    ("What is the capital of Australia? Answer with one word.", r"canberra"),
+    ("What is the capital of Canada? Answer with one word.", r"ottawa"),
+    ("Which planet is known as the Red Planet? Answer with one word.", r"mars"),
+    ("What is the chemical symbol for gold?", r"\bau\b"),
+    ("What gas do plants absorb from the air for photosynthesis?", r"carbon dioxide|co2|co₂"),
+    ("How many continents are there on Earth? Answer with the number only.", r"\b7\b|seven"),
+    ("Who wrote 'Romeo and Juliet'?", r"shakespeare"),
+    ("What is the boiling point of water at sea level in degrees Celsius? Answer with the number only.", r"\b100\b"),
+    ("In which year did World War II end? Answer with the number only.", r"\b1945\b"),
+    ("What is the largest ocean on Earth? Answer with one word.", r"pacific"),
+    ("How many sides does a hexagon have? Answer with the number only.", r"\b6\b|six"),
+    ("What is the freezing point of water in degrees Fahrenheit? Answer with the number only.", r"\b32\b"),
+    ("Translate 'thank you' into French.", r"merci"),
+    ("What is the plural of 'mouse'? Answer with one word.", r"\bmice\b"),
+    ("Which language styles web pages: HTML, CSS or SQL? Answer with one word.", r"\bcss\b"),
+    ("In Python, what does len([1, 2, 3]) return? Answer with the number only.", r"\b3\b"),
+    ("What is the decimal number 5 in binary? Answer with the digits only.", r"\b101\b"),
+    ("What is the decimal number 255 in hexadecimal?", r"\b(0x)?ff\b"),
+    ("Alice is older than Bob. Bob is older than Carol. Who is the youngest? Answer with one word.", r"carol"),
+    ("If today is Monday, what day is it in 3 days? Answer with one word.", r"thursday"),
+    ("A farmer has 17 sheep. All but 9 run away. How many sheep are left? Answer with the number only.", r"\b9\b"),
+    ("Spell the word 'stressed' backwards. Answer with one word.", r"desserts"),
+]
+LONG = [
+    "Write a short story (about 150 words) about a robot that learns to paint.",
+    "Explain how a refrigerator keeps food cold, in about 150 words.",
+    "Write a Python function that returns the n-th Fibonacci number without recursion, "
+    "with a docstring and two example calls.",
+]
+CONTEXT_Q = "Answer from the text above, in a few words: what is the full name of this license, and who published it?"
+CONTEXT_RE = r"general public license.*free software foundation|free software foundation.*general public license"
+
+
+def log(msg):
+    print(f"\033[1;32m[*]\033[0m {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg):
+    print(f"llm-compare: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def context_text(chars):
+    """A long text that every Ubuntu has, cut at a paragraph end near `chars`."""
+    for f in ("/usr/share/common-licenses/GPL-3", "/usr/share/common-licenses/GPL"):
+        if os.path.exists(f):
+            t = open(f).read()
+            cut = t.rfind("\n\n", 0, chars)
+            return t[: cut if cut > 0 else chars].strip()
+    die("no /usr/share/common-licenses/GPL-3 (base-files)")
+
+
+# ------------------------------ system monitor ------------------------------
+
+def read_cpu():
+    out = {}
+    for line in open("/proc/stat"):
+        if line.startswith("cpu") and line[3].isdigit():
+            f = line.split()
+            v = list(map(int, f[1:]))
+            idle = v[3] + v[4]
+            out[int(f[0][3:])] = (sum(v), idle)
+    return out
+
+
+def gpu_time_in_state():
+    """{freq_hz: ms} from devfreq trans_stat"""
+    res = {}
+    try:
+        for line in open("/sys/class/devfreq/3d00000.gpu/trans_stat"):
+            m = re.match(r"\s*\*?\s*(\d+):.*\s(\d+)\s*$", line)
+            if m:
+                res[int(m.group(1))] = int(m.group(2))
+    except OSError:
+        pass
+    return res
+
+
+def thermal():
+    zones = {}
+    for z in os.listdir("/sys/class/thermal"):
+        if not z.startswith("thermal_zone"):
+            continue
+        try:
+            name = open(f"/sys/class/thermal/{z}/type").read().strip()
+            zones[name] = int(open(f"/sys/class/thermal/{z}/temp").read()) / 1000
+        except (OSError, ValueError):
+            pass
+    pick = lambda pre: max([v for k, v in zones.items() if any(k.startswith(p) for p in pre)] or [float("nan")])
+    return pick(["cpu"]), pick(["gpu"]), pick(["compute", "q6-hvx"])
+
+
+def battery():
+    """battery power in W while discharging, else None"""
+    b = "/sys/class/power_supply/max170xx_battery"
+    try:
+        online = open("/sys/class/power_supply/max77705-charger/online").read().strip() == "1"
+        if online:
+            return None
+        i = int(open(f"{b}/current_now").read())      # µA, negative while discharging
+        v = int(open(f"{b}/voltage_now").read())      # µV
+        return abs(i) * v / 1e12
+    except (OSError, ValueError):
+        return None
+
+
+class Monitor(threading.Thread):
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.stop_ev = threading.Event()
+        self.samples = []
+
+    def run(self):
+        c0, g0 = read_cpu(), gpu_time_in_state()
+        self.cpu0, self.gpu0 = c0, g0
+        while not self.stop_ev.wait(0.5):
+            c1 = read_cpu()
+            busy = sum(1 - (c1[k][1] - c0[k][1]) / max(1, c1[k][0] - c0[k][0]) for k in c1 if k in c0)
+            big = sum(1 - (c1[k][1] - c0[k][1]) / max(1, c1[k][0] - c0[k][0]) for k in c1 if k in c0 and k >= 4)
+            c0 = c1
+            tc, tg, td = thermal()
+            mem = 0
+            for line in open("/proc/meminfo"):
+                if line.startswith("MemAvailable"):
+                    mem = int(line.split()[1]) // 1024
+            self.samples.append(dict(busy=busy, big=big, tc=tc, tg=tg, td=td, mem=mem, w=battery()))
+
+    def result(self):
+        self.stop_ev.set()
+        self.join()
+        s = self.samples or [dict(busy=0, big=0, tc=float("nan"), tg=float("nan"), td=float("nan"), mem=0, w=None)]
+        g1 = gpu_time_in_state()
+        dt = {f: g1.get(f, 0) - self.gpu0.get(f, 0) for f in g1}
+        tot = sum(dt.values())
+        fmin = min(dt) if dt else 0
+        watts = [x["w"] for x in s if x["w"] is not None]
+        return dict(
+            cpu_busy_cores=sum(x["busy"] for x in s) / len(s),
+            big_busy_cores=sum(x["big"] for x in s) / len(s),
+            # devfreq counts time only at clock changes: none means the GPU stayed idle
+            gpu_mhz=(sum(f * t for f, t in dt.items()) / tot / 1e6) if tot else None,
+            gpu_active=(sum(t for f, t in dt.items() if f > fmin) / tot) if tot else 0.0,
+            max_temp_cpu=max(x["tc"] for x in s), max_temp_gpu=max(x["tg"] for x in s),
+            max_temp_dsp=max(x["td"] for x in s), min_mem_available_mb=min(x["mem"] for x in s),
+            battery_w=(sum(watts) / len(watts)) if watts else None)
+
+
+# ------------------------------ engines ------------------------------
+
+def prompts():
+    p = [dict(set="quiz", prompt=q, max_tokens=160, check=r) for q, r in QUIZ]
+    p += [dict(set="long", prompt=q, max_tokens=256) for q in LONG]
+    for n in (2500, 7500):
+        p.append(dict(set=f"context{n}", prompt=context_text(n) + "\n\n" + CONTEXT_Q, max_tokens=48, check=CONTEXT_RE))
+    return p
+
+
+def run_cdsp(model, items, quick):
+    exe = os.environ.get("CDSP_QWEN") or shutil.which("cdsp-qwen") or \
+        os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "cdsp-llm", "cdsp-qwen")
+    if not os.path.exists(os.path.join(MODELS, f"{model}-cdsp", "model.json")):
+        log(f"converting Qwen/{model} for the DSP (cdsp-qwen get)")
+        subprocess.run([exe, "get", f"Qwen/{model}"], check=True)
+    lines = [json.dumps(dict(prompt="Hi", max_tokens=4))]          # warm-up, not counted
+    lines += [json.dumps(dict(prompt=i["prompt"], max_tokens=i["max_tokens"])) for i in items]
+    t0 = time.time()
+    p = subprocess.Popen([exe, "batch", "-m", model], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    p.stdin.write("\n".join(lines) + "\n")
+    p.stdin.close()
+    res, load_s = [], None
+    for line in p.stdout:
+        j = json.loads(line)
+        if "load_s" in j:
+            load_s = time.time() - t0     # with the container start
+            continue
+        res.append(j)
+    if p.wait():
+        die("cdsp-qwen batch failed")
+    res = res[1:]
+    out = [dict(answer=r["answer"], prompt_tokens=r["prompt_tokens"], prefill_s=r["prefill_s"],
+                decode_tokens=r["gen_tokens"], decode_s=r["gen_s"]) for r in res]
+    return load_s, out
+
+
+def mnn_model(model):
+    d = os.path.join(MODELS, f"{model}-MNN")
+    files = ["config.json", "llm.mnn", "llm.mnn.json", "llm.mnn.weight", "llm_config.json", "tokenizer.mtok"]
+    if all(os.path.exists(os.path.join(d, f)) for f in files):
+        return d
+    os.makedirs(d, exist_ok=True)
+    for f in files + ["export_args.json", "LICENSE"]:
+        if os.path.exists(os.path.join(d, f)):
+            continue
+        log(f"downloading taobao-mnn/{model}-MNN/{f}")
+        url = f"https://huggingface.co/taobao-mnn/{model}-MNN/resolve/main/{f}"
+        try:
+            with urllib.request.urlopen(url) as r, open(os.path.join(d, f + ".part"), "wb") as o:
+                shutil.copyfileobj(r, o, 1 << 20)
+            os.rename(os.path.join(d, f + ".part"), os.path.join(d, f))
+        except Exception as e:
+            if f in files:
+                die(f"no MNN build of {model} ({url}: {e})")
+    return d
+
+
+def http(path, body=None, timeout=600):
+    req = urllib.request.Request(f"http://127.0.0.1:{PORT}{path}", data=json.dumps(body).encode() if body else None,
+                                 headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.load(r)
+
+
+def run_mnn(model, backend, items, quick):
+    if not os.path.exists(f"{MNN}/mnncli"):
+        die("MNN is not installed (sudo apt install s20fe-llm)")
+    if subprocess.run(["pgrep", "-x", "mnncli"], capture_output=True).returncode == 0:
+        die("an MNN server is running (llm-serve?): stop it first (systemctl --user stop llm-serve)")
+    d = mnn_model(model)
+    c = json.load(open(os.path.join(d, "config.json")))
+    c.update(backend_type=backend, sampler_type="greedy", max_new_tokens=256, context_length=4096, chunk=128,
+             prompt_cache=False, reuse_kv=False)
+    c.setdefault("jinja", {}).setdefault("context", {})["enable_thinking"] = False
+    cfg = os.path.join(d, f"compare-{backend}.json")
+    json.dump(c, open(cfg, "w"), indent=1)
+    env = dict(os.environ, LD_LIBRARY_PATH=MNN)
+    cmd = [f"{MNN}/mnncli", "serve", model, "--config", cfg, "--host", "127.0.0.1", "--port", str(PORT)]
+    if backend == "cpu":
+        cmd = ["taskset", "-c", "4-7"] + cmd      # MNN does not pin its threads: the big cores
+    t0 = time.time()
+    srv = subprocess.Popen(cmd, cwd=d, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    try:
+        for _ in range(600):
+            try:
+                http("/v1/models", timeout=2)
+                break
+            except Exception:
+                if srv.poll() is not None:
+                    die(f"mnncli ({backend}) exited while loading")
+                time.sleep(0.5)
+        load_s = time.time() - t0
+        ask = lambda q, n: http("/v1/chat/completions", dict(model=model, messages=[{"role": "user", "content": q}],
+                                                            max_tokens=n, temperature=0))
+        ask("Hi", 4)                       # warm-up (the GPU tunes its kernels on first use)
+        out = []
+        for i in items:
+            r = ask(i["prompt"], i["max_tokens"])
+            t = r.get("mnn_timings", {})
+            out.append(dict(answer=r["choices"][0]["message"]["content"], prompt_tokens=r["usage"]["prompt_tokens"],
+                            prefill_s=t.get("prefill_ms", 0) / 1000, decode_tokens=t.get("decode_tokens", 0),
+                            decode_s=t.get("decode_ms", 0) / 1000))
+        return load_s, out
+    finally:
+        os.killpg(srv.pid, signal.SIGTERM)
+        try:
+            srv.wait(30)
+        except subprocess.TimeoutExpired:
+            os.killpg(srv.pid, signal.SIGKILL)
+        time.sleep(3)                       # let the memory come back
+
+
+# ------------------------------ report ------------------------------
+
+def strip_think(a):
+    return re.sub(r"<think>.*?</think>", "", a, flags=re.S).strip()
+
+
+def quiz_ok(item, answer):
+    """the right answer in the opening or the conclusion (150 characters each): a long
+    explanation in between tends to echo the question and its wrong options"""
+    a = strip_think(answer).strip()
+    return any(re.search(item["check"], t, re.I) for t in (a[:150], a[-150:]))
+
+
+def summarize(items, res):
+    s = {}
+    q = [(i, r) for i, r in zip(items, res) if i["set"] == "quiz"]
+    s["quiz_right"] = sum(quiz_ok(i, r["answer"]) for i, r in q)
+    s["quiz_total"] = len(q)
+    short = [r for i, r in q]
+    s["prefill_short"] = sum(r["prompt_tokens"] for r in short) / max(1e-9, sum(r["prefill_s"] for r in short))
+    lg = [r for i, r in zip(items, res) if i["set"] == "long"]
+    s["decode_long"] = sum(r["decode_tokens"] for r in lg) / max(1e-9, sum(r["decode_s"] for r in lg))
+    s["decode_quiz"] = sum(r["decode_tokens"] for r in short) / max(1e-9, sum(r["decode_s"] for r in short))
+    for i, r in zip(items, res):
+        if i["set"].startswith("context"):
+            s[f"{i['set']}_tokens"] = r["prompt_tokens"]
+            s[f"{i['set']}_prefill"] = r["prompt_tokens"] / max(1e-9, r["prefill_s"])
+            s[f"{i['set']}_right"] = bool(re.search(i["check"], strip_think(r["answer"]), re.I | re.S))
+    return s
+
+
+def fmt(v, f="{:.1f}"):
+    if v is None or (isinstance(v, float) and v != v):
+        return "–"
+    return f.format(v)
+
+
+def report(model, backends, R, items):
+    names = {"cdsp": "DSP (cdsp-qwen)", "opencl": "GPU (MNN OpenCL)", "cpu": "CPU (MNN, 4 big cores)"}
+    rows = []
+    add = lambda label, fn: rows.append([label] + [fn(R[b]) for b in backends])
+    add("load time, s", lambda r: fmt(r["load_s"]))
+    add("quiz: right answers", lambda r: f"{r['s']['quiz_right']} / {r['s']['quiz_total']}")
+    for k in sorted(x for x in R[backends[0]]["s"] if x.endswith("_right") and x.startswith("context")):
+        n = k[: -len("_right")]
+        add(f"long text ({R[backends[0]]['s'][n + '_tokens']} tokens): answer right",
+            lambda r, n=n: "yes" if r["s"].get(n + "_right") else "no")
+    add("prompt speed, short prompts (tok/s)", lambda r: fmt(r["s"]["prefill_short"]))
+    for k in sorted(x for x in R[backends[0]]["s"] if x.endswith("_prefill")):
+        n = k[: -len("_prefill")]
+        add(f"prompt speed, {R[backends[0]]['s'][n + '_tokens']} tokens (tok/s)", lambda r, k=k: fmt(r["s"][k]))
+    add("generation speed, long answers (tok/s)", lambda r: fmt(r["s"]["decode_long"]))
+    add("generation speed, short answers (tok/s)", lambda r: fmt(r["s"]["decode_quiz"]))
+    add("CPU: busy cores, average (of 8)", lambda r: fmt(r["mon"]["cpu_busy_cores"], "{:.2f}"))
+    add("GPU: share of time above idle clock", lambda r: fmt(100 * r["mon"]["gpu_active"], "{:.0f} %"))
+    add("hottest CPU / GPU / DSP sensor, °C",
+        lambda r: f"{fmt(r['mon']['max_temp_cpu'], '{:.0f}')} / {fmt(r['mon']['max_temp_gpu'], '{:.0f}')} / {fmt(r['mon']['max_temp_dsp'], '{:.0f}')}")
+    add("lowest available memory, MB", lambda r: fmt(r["mon"]["min_mem_available_mb"], "{:.0f}"))
+    add("battery power, W", lambda r: fmt(r["mon"]["battery_w"], "{:.2f}") if r["mon"]["battery_w"] else "on charger")
+    if "cdsp" in backends:
+        base = [strip_think(x["answer"]).strip().lower() for x, i in zip(R["cdsp"]["res"], items) if i["set"] == "quiz"]
+        add("quiz answers identical to the DSP's", lambda r: "—" if r is R["cdsp"] else "{} / {}".format(
+            sum(a == strip_think(x["answer"]).strip().lower()
+                for a, (x, i) in zip(base, [(x, i) for x, i in zip(r["res"], items) if i["set"] == "quiz"])), len(base)))
+    w = [max(len(str(r[c])) for r in rows + [[""] + [names[b] for b in backends]]) for c in range(len(rows[0]))]
+    head = [f"{model}"] + [names[b] for b in backends]
+    out = [f"## {model}: DSP vs GPU vs CPU", "",
+           "| " + " | ".join(h.ljust(w[i]) for i, h in enumerate(head)) + " |",
+           "|" + "|".join("-" * (x + 2) for x in w) + "|"]
+    out += ["| " + " | ".join(str(c).ljust(w[i]) for i, c in enumerate(r)) + " |" for r in rows]
+    return "\n".join(out)
+
+
+def answers_md(backends, R, items):
+    out = ["# Answers", ""]
+    for n, i in enumerate(items):
+        p = i["prompt"] if len(i["prompt"]) < 300 else f"[{len(i['prompt'])} characters of text] … {CONTEXT_Q}"
+        out += [f"## {n + 1}. ({i['set']}) {p}", ""]
+        for b in backends:
+            a = strip_think(R[b]["res"][n]["answer"])
+            ok = ""
+            if "check" in i:
+                good = quiz_ok(i, a) if i["set"] == "quiz" else re.search(i["check"], a, re.I | re.S)
+                ok = " ✓" if good else " ✗"
+            out += [f"**{b}{ok}:**", "", a, ""]
+    return "\n".join(out)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-m", "--model", default="Qwen3-1.7B", help="Qwen/<model> on Hugging Face (default Qwen3-1.7B)")
+    ap.add_argument("-b", "--backends", default="cdsp,opencl,cpu")
+    ap.add_argument("-o", "--out")
+    ap.add_argument("--quick", action="store_true", help="8 quiz questions, 1 long answer, the short long text")
+    ap.add_argument("--rescore", metavar="DIR", help="rebuild report.md and answers.md from DIR/results.json")
+    a = ap.parse_args()
+    if a.rescore:
+        d = json.load(open(os.path.join(a.rescore, "results.json")))
+        items, R = d["items"], d["results"]
+        backends = list(R)
+        for b in backends:
+            R[b]["s"] = summarize(items, R[b]["res"])
+        rep = report(d["model"], backends, R, items)
+        open(os.path.join(a.rescore, "report.md"), "w").write(rep + "\n")
+        open(os.path.join(a.rescore, "answers.md"), "w").write(answers_md(backends, R, items) + "\n")
+        json.dump(d, open(os.path.join(a.rescore, "results.json"), "w"), indent=1)
+        print(rep)
+        return
+    backends = [b.strip() for b in a.backends.split(",") if b.strip()]
+    for b in backends:
+        if b not in ("cdsp", "opencl", "cpu"):
+            die(f"unknown backend {b}")
+    items = prompts()
+    if a.quick:
+        q = [i for i in items if i["set"] == "quiz"][:8]
+        items = q + [i for i in items if i["set"] == "long"][:1] + [i for i in items if i["set"] == "context2500"]
+    out = a.out or os.path.expanduser(time.strftime("~/llm-compare/%Y%m%d-%H%M%S"))
+    os.makedirs(out, exist_ok=True)
+    R = {}
+    for b in backends:
+        log(f"{b}: {len(items)} prompts")
+        mon = Monitor()
+        mon.start()
+        load_s, res = run_cdsp(a.model, items, a.quick) if b == "cdsp" else run_mnn(a.model, b, items, a.quick)
+        R[b] = dict(load_s=load_s, res=res, mon=mon.result())
+        R[b]["s"] = summarize(items, res)
+        log(f"{b}: quiz {R[b]['s']['quiz_right']}/{R[b]['s']['quiz_total']}, "
+            f"generation {R[b]['s']['decode_long']:.1f} tok/s")
+        time.sleep(5)                     # cool down a little between engines
+    rep = report(a.model, backends, R, items)
+    open(os.path.join(out, "report.md"), "w").write(rep + "\n")
+    open(os.path.join(out, "answers.md"), "w").write(answers_md(backends, R, items) + "\n")
+    json.dump(dict(model=a.model, items=items, results=R), open(os.path.join(out, "results.json"), "w"), indent=1)
+    print(rep)
+    print(f"\n(answers: {out}/answers.md)")
+
+
+if __name__ == "__main__":
+    main()
