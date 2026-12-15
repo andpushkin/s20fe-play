@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Build the CPU side of FastRPC for the phone's compute DSP (cDSP) and the cdsp-hello
-# example, staged for the s20fe-cdsp package (scripts/build-debs.sh cdsp):
+# Build the CPU side of FastRPC for the phone's compute DSP (cDSP), the cdsp-hello example and
+# cdsp-llm (Qwen on the DSP), staged for the s20fe-cdsp package (scripts/build-debs.sh cdsp):
 #   - qualcomm/fastrpc (libcdsprpc, headers, fastrpc-healthcheck), arm64 -> work/cdsp/phone
 #   - tools/cdsp: the example's DSP skeleton (Hexagon v66, upstream LLVM) and its CPU side
+#   - tools/cdsp-llm: the 4-bit matrix kernel for the DSP, libcdsp_llm.so and cdsp-qwen
 # Runs on the host, everything in Docker: an arm64 cross build on a PC (or CI), a native
 # build on the phone itself.
 #
@@ -88,6 +89,13 @@ docker run --rm -u "$UG" -v "$C:/c" -w /c/hello "$IMAGE" sh -ec "
     -L/c/stage/usr/lib/aarch64-linux-gnu -lcdsprpc" \
   || die "cdsp-hello build failed"
 
+# ---- cdsp-llm: the DSP matrix kernel and the CPU library (driven by cdsp-qwen) ----
+log "building cdsp-llm (tools/cdsp-llm)"
+rm -rf "$C/llm" && mkdir -p "$C/llm" && cp "$HERE"/tools/cdsp-llm/{*.c,build.sh} "$C/llm/"
+docker run --rm -u "$UG" -v "$C:/c" -w /c/llm "$IMAGE" sh -ec "
+  CC=$CC_ARM FASTRPC=/c/stage/usr FASTRPC_LIBDIR=/c/stage/usr/lib/aarch64-linux-gnu ./build.sh" \
+  || die "cdsp-llm build failed"
+
 # ---- stage the package contents ----
 P="$C/phone"
 rm -rf "$P" && mkdir -p "$P/usr/lib/aarch64-linux-gnu" "$P/usr/include" "$P/usr/bin" "$P/usr/lib/s20fe-cdsp"
@@ -99,6 +107,9 @@ cp -a "$S/include/fastrpc" "$P/usr/include/"
 install -m755 "$S/bin/fastrpc-healthcheck" "$P/usr/bin/"
 install -m755 "$C/hello/npuhello" "$P/usr/lib/s20fe-cdsp/cdsp-hello"
 install -m644 "$C/hello/libnpuhello_skel.so" "$P/usr/lib/s20fe-cdsp/"
+install -m644 "$C/llm/libcdsp_llm.so" "$C/llm/libcdsp_llm_skel.so" "$P/usr/lib/s20fe-cdsp/"
+install -m755 "$C/llm/cdsp-llm-selftest" "$P/usr/lib/s20fe-cdsp/"
+install -m755 "$HERE/tools/cdsp-llm/cdsp-qwen" "$P/usr/bin/"
 cat > "$P/usr/bin/cdsp-hello" <<'EOF'
 #!/bin/sh
 # Run a scalar sum and an HVX vector add on the compute DSP and check the results.
@@ -107,4 +118,5 @@ exec /usr/lib/s20fe-cdsp/cdsp-hello "$@"
 EOF
 chmod 755 "$P/usr/bin/cdsp-hello"
 file "$P/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1.0.0" | grep -q 'ARM aarch64' || die "libcdsprpc is not arm64"
+file "$P/usr/lib/s20fe-cdsp/libcdsp_llm.so" | grep -q 'ARM aarch64' || die "libcdsp_llm is not arm64"
 log "staged in work/cdsp/phone: $(cd "$P" && find . -type f | wc -l) files"

@@ -1,0 +1,506 @@
+#!/usr/bin/env python3
+"""cdsp-qwen: a Qwen chat model on the phone's compute DSP (Hexagon cDSP).
+
+  cdsp-qwen [get] [--keep] [REPO]
+                              download REPO from Hugging Face (default Qwen/Qwen3-1.7B) and
+                              convert it for the DSP -> ~/models/<name>-cdsp; the download is
+                              deleted afterwards unless --keep
+  cdsp-qwen chat [-m NAME] [-t] [-g] [-n MAX] [PROMPT...]
+                              chat (no PROMPT: interactive); -t lets the model think,
+                              -g greedy decoding, -n longest answer in tokens
+  cdsp-qwen list              converted models
+  cdsp-qwen ppl [-m NAME] [FILE]   perplexity over a text (a quick correctness check)
+
+Every matrix multiplication runs on the DSP with 4-bit weights; the CPU does the rest on one
+or two cores. Supported: standard Qwen models (Qwen3 and Qwen2.5 dense, e.g. Qwen3-0.6B,
+Qwen3-1.7B, Qwen3-4B, Qwen2.5-1.5B-Instruct). Not Qwen3.5 (linear attention) or MoE models.
+
+Runs in Docker: the image s20fe-cdsp-qwen (built from this script on first use) holds Python
+with Hugging Face's transformers/tokenizers (no torch); the DSP library and devices come from
+the host (package s20fe-cdsp). Environment: CDSP_QWEN_MODELS (default ~/models),
+HF_TOKEN (gated models), CDSP_LLM_LIB (directory of libcdsp_llm.so and the DSP module),
+CDSP_LLM_CPU=1 (the same integer math on the CPU, for checks), CDSP_LLM_LANES, CDSP_LLM_THREADS.
+"""
+import hashlib
+import os
+import shutil
+import subprocess
+import sys
+
+IMAGE = "s20fe-cdsp-qwen"
+DEFAULT_REPO = "Qwen/Qwen3-1.7B"
+DOCKERFILE = r"""
+FROM ubuntu:26.04
+RUN apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      python3 python3-pip python3-numpy ca-certificates libyaml-0-2 libbsd0 >/dev/null && \
+    rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir --break-system-packages "transformers>=4.51" "huggingface_hub>=0.30" jinja2 >/dev/null
+ENV HF_HUB_DISABLE_TELEMETRY=1 TRANSFORMERS_NO_ADVISORY_WARNINGS=1 PYTHONUNBUFFERED=1
+"""
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+# ============================== host side: Docker ==============================
+
+def die(msg):
+    print(f"cdsp-qwen: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def host_main(argv):
+    if not shutil.which("docker"):
+        die("docker is not installed (sudo apt install docker.io; sudo usermod -aG docker $USER)")
+    tag = f"{IMAGE}:{hashlib.sha256(DOCKERFILE.encode()).hexdigest()[:12]}"
+    if subprocess.run(["docker", "image", "inspect", tag], capture_output=True).returncode != 0:
+        print(f"[*] building the Docker image {tag} (Python, transformers, tokenizers; once)", file=sys.stderr)
+        r = subprocess.run(["docker", "build", "-q", "-t", tag, "-"], input=DOCKERFILE.encode(), stdout=subprocess.DEVNULL)
+        if r.returncode:
+            die("docker build failed")
+        subprocess.run(["docker", "tag", tag, f"{IMAGE}:latest"], capture_output=True)
+    models = os.path.expanduser(os.environ.get("CDSP_QWEN_MODELS", "~/models"))
+    os.makedirs(models, exist_ok=True)
+    args = ["docker", "run", "--rm", "--init", "-u", f"{os.getuid()}:{os.getgid()}",
+            "-v", f"{models}:/models", "-v", f"{os.path.realpath(__file__)}:/cdsp-qwen:ro",
+            "-e", "CDSP_QWEN_IN_DOCKER=1", "-e", "HOME=/tmp", "-e", "HF_HOME=/models/.hf"]
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        args.append("-it")
+    else:
+        args.append("-i")
+    for e in ("HF_TOKEN", "CDSP_LLM_CPU", "CDSP_LLM_LANES", "CDSP_LLM_THREADS", "HF_ENDPOINT"):
+        if os.environ.get(e):
+            args += ["-e", f"{e}={os.environ[e]}"]
+    cmd = argv[0] if argv else "get"
+    if cmd in ("chat", "ppl"):
+        lib = os.environ.get("CDSP_LLM_LIB") or next(
+            (d for d in (HERE, "/usr/lib/s20fe-cdsp") if os.path.exists(os.path.join(d, "libcdsp_llm.so"))), None)
+        if not lib:
+            die("libcdsp_llm.so not found (install s20fe-cdsp, or set CDSP_LLM_LIB)")
+        rpc = os.path.realpath("/usr/lib/aarch64-linux-gnu/libcdsprpc.so.1")
+        if not os.path.exists(rpc):
+            die("libcdsprpc.so.1 not found (install s20fe-cdsp)")
+        if not os.path.exists("/dev/fastrpc-cdsp"):
+            die("/dev/fastrpc-cdsp is missing: the compute DSP is not running (systemctl status s20fe-cdsp)")
+        args += ["-v", f"{os.path.realpath(lib)}:/opt/cdsp-llm:ro", "-v", f"{rpc}:/opt/cdsp-rpc/libcdsprpc.so.1:ro",
+                 "-v", "/usr/lib/dsp:/usr/lib/dsp:ro", "-e", "LD_LIBRARY_PATH=/opt/cdsp-rpc",
+                 "-e", "DSP_LIBRARY_PATH=/opt/cdsp-llm;/usr/lib/dsp/cdsp"]
+        for d in ("/dev/fastrpc-cdsp", "/dev/fastrpc-cdsp-secure", "/dev/dma_heap/system"):
+            if os.path.exists(d):
+                args += ["--device", d]
+        gid = os.stat("/dev/fastrpc-cdsp").st_gid
+        args += ["--group-add", str(gid)]
+    cpus = os.environ.get("CDSP_QWEN_CPUS", "4-7")     # the big cores: the little ones are much slower
+    if cpus:
+        args += ["--cpuset-cpus", cpus]
+    args += [f"{IMAGE}:latest", "python3", "/cdsp-qwen"] + argv
+    os.execvp("docker", args)
+
+
+# ============================== in the container ==============================
+
+MODELS = "/models"
+# tensor kinds, as in cdsp_llm.c
+T_EMBED, T_LMHEAD, T_FINAL_NORM, T_ATTN_NORM, T_FFN_NORM, T_QKV, T_QKV_BIAS, T_Q_NORM, T_K_NORM, T_O, T_GU, T_DOWN = range(12)
+TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt",
+                   "special_tokens_map.json", "added_tokens.json", "generation_config.json", "config.json",
+                   "chat_template.jinja", "LICENSE", "README.md")
+
+
+class SafeTensors:
+    """Reads tensors from Hugging Face safetensors files as float32 (bf16, f16, f32)."""
+
+    def __init__(self, files):
+        import json
+        import numpy as np
+        self.np = np
+        self.where = {}
+        for f in files:
+            with open(f, "rb") as fh:
+                n = int.from_bytes(fh.read(8), "little")
+                head = json.loads(fh.read(n))
+            mm = np.memmap(f, dtype=np.uint8, mode="r")
+            for name, info in head.items():
+                if name != "__metadata__":
+                    self.where[name] = (mm, 8 + n, info)
+
+    def __contains__(self, name):
+        return name in self.where
+
+    def shape(self, name):
+        return tuple(self.where[name][2]["shape"])
+
+    def get(self, name, rows=None):
+        np = self.np
+        mm, base, info = self.where[name]
+        shape = info["shape"]
+        a, b = info["data_offsets"]
+        dt = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32}[info["dtype"]]
+        raw = mm[base + a:base + b].view(dt).reshape(shape)
+        if rows is not None:
+            raw = raw[rows[0]:rows[1]]
+        if info["dtype"] == "BF16":
+            return (raw.astype(np.uint32) << 16).view(np.float32)
+        return raw.astype(np.float32)
+
+
+def quant_q4(W):
+    """float32 [n, K] -> (stream bytes for the DSP, row scales); see cdsp_llm_skel.c."""
+    import numpy as np
+    n, K = W.shape
+    assert K % 128 == 0, f"K={K} is not a multiple of 128"
+    pad = (-n) % 32
+    if pad:
+        W = np.concatenate([W, np.zeros((pad, K), np.float32)])
+    nb = K // 64
+    Wb = W.reshape(-1, nb, 64)
+    amax = np.abs(Wb).max(-1)
+    best_s, best_e = amax / 7.5, np.full(amax.shape, np.inf, np.float32)
+    for d in (7.0, 7.25, 7.5, 7.75, 8.0, 8.5, 9.0):     # pick the block scale with the least error
+        s = amax / d
+        inv = np.where(s > 0, 1 / np.where(s > 0, s, 1), 0)[..., None]
+        q = np.clip(np.rint(Wb * inv), -8, 7)
+        e = ((Wb - q * s[..., None]) ** 2).sum(-1)
+        better = e < best_e
+        best_s, best_e = np.where(better, s, best_s), np.where(better, e, best_e)
+    S = best_s.max(1)
+    sig = np.rint(best_s / np.where(S > 0, S, 1)[:, None] * 65535).astype(np.uint32)
+    s = S[:, None] * sig / 65535
+    inv = np.where(s > 0, 1 / np.where(s > 0, s, 1), 0)[..., None]
+    q = (np.clip(np.rint(Wb * inv), -8, 7) + 8).astype(np.uint8)
+    T, nbp = q.shape[0] // 32, nb // 2
+    q = q.reshape(T, 32, nbp, 2, 8, 2, 4)
+    packed = (q[..., 0, :] | (q[..., 1, :] << 4)).transpose(0, 2, 3, 4, 1, 5).reshape(T, nbp, 2048)
+    sig = sig.reshape(T, 32, nbp, 2)
+    words = (sig[..., 0] | (sig[..., 1] << 16)).astype("<u4").transpose(0, 2, 1)
+    scales = np.ascontiguousarray(words).view(np.uint8).reshape(T, nbp, 128)
+    stream = np.concatenate([packed, scales], axis=2)
+    return stream.tobytes(), S[:n].astype(np.float32)
+
+
+def convert(repo, keep=False):
+    import json
+    import numpy as np
+    from huggingface_hub import snapshot_download
+    name = repo.rstrip("/").split("/")[-1]
+    out = os.path.join(MODELS, f"{name}-cdsp")
+    if os.path.exists(os.path.join(out, "model.json")):
+        print(f"[*] {out[1:]} exists already (delete it to convert again)")
+        return
+    print(f"[*] downloading {repo} from Hugging Face")
+    dl = os.path.join(MODELS, ".download", name)      # plain files (resumable); deleted after converting
+    src = snapshot_download(repo, local_dir=dl,
+                            allow_patterns=["*.json", "*.safetensors", "*.txt", "*.jinja", "LICENSE", "README.md"])
+    cfg = json.load(open(os.path.join(src, "config.json")))
+    if cfg.get("text_config"):
+        cfg = {**cfg, **cfg["text_config"]}
+    arch = (cfg.get("architectures") or ["?"])[0]
+    if arch not in ("Qwen3ForCausalLM", "Qwen2ForCausalLM"):
+        die(f"{repo} is a {arch}; supported: Qwen3ForCausalLM and Qwen2ForCausalLM (dense Qwen3 / Qwen2.5)")
+    if cfg.get("rope_scaling"):
+        print(f"[!] rope_scaling {cfg['rope_scaling']} is ignored (fine for contexts up to the original length)")
+    st = SafeTensors(sorted(os.path.join(src, f) for f in os.listdir(src) if f.endswith(".safetensors")))
+    H, L = cfg["hidden_size"], cfg["num_hidden_layers"]
+    nh, nkv = cfg["num_attention_heads"], cfg["num_key_value_heads"]
+    hd = cfg.get("head_dim") or H // nh
+    I, V = cfg["intermediate_size"], cfg["vocab_size"]
+    tied = bool(cfg.get("tie_word_embeddings")) or "lm_head.weight" not in st
+    qk_norm = "model.layers.0.self_attn.q_norm.weight" in st
+    bias = "model.layers.0.self_attn.q_proj.bias" in st
+    os.makedirs(out + ".part", exist_ok=True)
+    tensors = []
+    fh = open(os.path.join(out + ".part", "model.cdsp"), "wb")
+
+    def put(data):
+        off = fh.tell()
+        fh.write(data)
+        fh.write(b"\0" * ((-fh.tell()) % 4096))
+        return off
+
+    def q4(kind, layer, names, rows_chunk=8192):
+        Ws = [n for n in names]
+        n = sum(st.shape(x)[0] for x in Ws)
+        K = st.shape(Ws[0])[1]
+        off = fh.tell()
+        scales = []
+        for x in Ws:                    # big tensors (the embedding) in slices of rows
+            nx = st.shape(x)[0]
+            for r0 in range(0, nx, rows_chunk):
+                stream, S = quant_q4(st.get(x, (r0, min(nx, r0 + rows_chunk))))
+                fh.write(stream)
+                scales.append(S)
+        if n % 32:
+            die("row counts that are not a multiple of 32 inside a fused matrix are not supported")
+        size = fh.tell() - off
+        fh.write(b"\0" * ((-fh.tell()) % 4096))
+        off2 = put(np.concatenate(scales).tobytes())
+        tensors.append(dict(kind=kind, layer=layer, offset=off, size=size, offset2=off2, n=n, k=K))
+
+    def f32(kind, layer, arr):
+        arr = np.ascontiguousarray(arr, np.float32)
+        tensors.append(dict(kind=kind, layer=layer, offset=put(arr.tobytes()), size=arr.nbytes, offset2=0, n=arr.size, k=1))
+
+    print(f"[*] converting: {L} layers, hidden {H}, heads {nh}/{nkv}x{hd}, ffn {I}, vocab {V}" +
+          (", tied embeddings" if tied else "") + (", qk-norm" if qk_norm else "") + (", qkv bias" if bias else ""))
+    q4(T_EMBED, -1, ["model.embed_tokens.weight"])
+    if not tied:
+        q4(T_LMHEAD, -1, ["lm_head.weight"])
+    f32(T_FINAL_NORM, -1, st.get("model.norm.weight"))
+    for l in range(L):
+        p = f"model.layers.{l}."
+        print(f"\r    layer {l + 1}/{L}", end="", flush=True)
+        f32(T_ATTN_NORM, l, st.get(p + "input_layernorm.weight"))
+        f32(T_FFN_NORM, l, st.get(p + "post_attention_layernorm.weight"))
+        q4(T_QKV, l, [p + f"self_attn.{x}_proj.weight" for x in "qkv"])
+        if bias:
+            f32(T_QKV_BIAS, l, np.concatenate([st.get(p + f"self_attn.{x}_proj.bias") for x in "qkv"]))
+        if qk_norm:
+            f32(T_Q_NORM, l, st.get(p + "self_attn.q_norm.weight"))
+            f32(T_K_NORM, l, st.get(p + "self_attn.k_norm.weight"))
+        q4(T_O, l, [p + "self_attn.o_proj.weight"])
+        q4(T_GU, l, [p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"])
+        q4(T_DOWN, l, [p + "mlp.down_proj.weight"])
+    print()
+    fh.close()
+    for f in TOKENIZER_FILES:
+        if os.path.exists(os.path.join(src, f)):
+            shutil.copy(os.path.join(src, f), os.path.join(out + ".part", f))
+    meta = dict(format=1, repo=repo, config=dict(
+        hidden=H, layers=L, heads=nh, kv_heads=nkv, head_dim=hd, inter=I, vocab=V, qk_norm=int(qk_norm),
+        qkv_bias=int(bias), tied=int(tied), eps=cfg.get("rms_norm_eps", 1e-6), theta=cfg.get("rope_theta", 1e6),
+        max_ctx=cfg.get("max_position_embeddings", 32768)), tensors=tensors)
+    json.dump(meta, open(os.path.join(out + ".part", "model.json"), "w"), indent=1)
+    os.rename(out + ".part", out)
+    size = os.path.getsize(os.path.join(out, "model.cdsp"))
+    if not keep:                       # the original weights are not needed any more
+        shutil.rmtree(dl, ignore_errors=True)
+    print(f"[*] done: ~/models/{name}-cdsp ({size / 2**30:.2f} GB); chat with: cdsp-qwen chat -m {name}")
+
+
+class Model:
+    def __init__(self, name, ctx=4096):
+        import ctypes
+        import json
+        d = os.path.join(MODELS, name if name.endswith("-cdsp") else name + "-cdsp")
+        if not os.path.exists(os.path.join(d, "model.json")):
+            die(f"no converted model {d[1:]} (cdsp-qwen list; cdsp-qwen get REPO)")
+        self.dir = d
+        meta = json.load(open(os.path.join(d, "model.json")))
+        c = meta["config"]
+        self.vocab = c["vocab"]
+        self.ctx = min(ctx, c["max_ctx"])
+        lib = ctypes.CDLL("/opt/cdsp-llm/libcdsp_llm.so")
+
+        class Cfg(ctypes.Structure):
+            _fields_ = [(f, ctypes.c_int32) for f in ("hidden", "layers", "heads", "kv_heads", "head_dim", "inter", "vocab",
+                                                      "ctx", "qk_norm", "qkv_bias", "tied", "lanes", "threads", "pad")] + \
+                       [("eps", ctypes.c_float), ("theta", ctypes.c_float)]
+
+        class Ten(ctypes.Structure):
+            _fields_ = [("kind", ctypes.c_int32), ("layer", ctypes.c_int32), ("offset", ctypes.c_uint64),
+                        ("size", ctypes.c_uint64), ("offset2", ctypes.c_uint64), ("n", ctypes.c_int32), ("k", ctypes.c_int32)]
+
+        cfg = Cfg(**{k: c[k] for k in ("hidden", "layers", "heads", "kv_heads", "head_dim", "inter", "vocab",
+                                        "qk_norm", "qkv_bias", "tied")}, ctx=self.ctx,
+                  lanes=int(os.environ.get("CDSP_LLM_LANES", "4")), threads=int(os.environ.get("CDSP_LLM_THREADS", "2")),
+                  eps=c["eps"], theta=c["theta"])
+        ts = (Ten * len(meta["tensors"]))(*[Ten(**t) for t in meta["tensors"]])
+        lib.cl_load.restype = ctypes.c_void_p
+        lib.cl_load.argtypes = [ctypes.c_char_p, ctypes.POINTER(Cfg), ctypes.POINTER(Ten), ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+        lib.cl_forward.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        lib.cl_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_double)]
+        lib.cl_free.argtypes = [ctypes.c_void_p]
+        err = ctypes.create_string_buffer(512)
+        self.lib, self.ct = lib, ctypes
+        self.h = lib.cl_load(os.path.join(d, "model.cdsp").encode(), ctypes.byref(cfg), ts, len(ts), err, len(err))
+        if not self.h:
+            die(err.value.decode())
+        import numpy as np
+        self.np = np
+        self.logits = np.zeros(self.vocab, np.float32)
+        self.pos = 0
+        self.tokens = []
+        self.on_cpu = bool(lib.cl_uses_cpu())
+
+    def feed(self, toks):
+        """Append tokens; returns the logits after the last one."""
+        ct = self.ct
+        if self.pos + len(toks) > self.ctx:
+            raise RuntimeError("context is full")
+        arr = (ct.c_int32 * len(toks))(*toks)
+        r = self.lib.cl_forward(self.h, arr, len(toks), self.pos, self.logits.ctypes.data_as(ct.c_void_p))
+        if r:
+            raise RuntimeError(f"forward failed (0x{r & 0xffffffff:x})")
+        self.pos += len(toks)
+        self.tokens += toks
+        return self.logits
+
+    def rewind(self, toks):
+        """Keep the cached prefix that matches toks; returns the tokens still to feed."""
+        n = 0
+        while n < min(len(toks), len(self.tokens)) and toks[n] == self.tokens[n]:
+            n += 1
+        if n == len(toks):
+            n -= 1                      # feed at least one token to get logits
+        self.pos, self.tokens = n, self.tokens[:n]
+        return toks[n:]
+
+    def stats(self):
+        out = (self.ct.c_double * 7)()
+        self.lib.cl_stats(self.h, out)
+        return list(out)
+
+
+def sample(np, logits, greedy, temp, top_k, top_p):
+    if greedy:
+        return int(np.argmax(logits))
+    idx = np.argpartition(-logits, top_k)[:top_k]
+    l = logits[idx] / max(temp, 1e-5)
+    p = np.exp(l - l.max())
+    p /= p.sum()
+    order = np.argsort(-p)
+    cum = np.cumsum(p[order])
+    keep = order[: int(np.searchsorted(cum, top_p)) + 1]
+    p2 = p[keep] / p[keep].sum()
+    return int(idx[keep[np.random.choice(len(keep), p=p2)]])
+
+
+def pick_model(name):
+    if name:
+        return name
+    have = sorted(d[:-5] for d in os.listdir(MODELS) if d.endswith("-cdsp") and os.path.exists(os.path.join(MODELS, d, "model.json")))
+    if not have:
+        die("no converted model yet: run cdsp-qwen get (downloads and converts Qwen/Qwen3-1.7B)")
+    return DEFAULT_REPO.split("/")[1] if DEFAULT_REPO.split("/")[1] in have else have[0]
+
+
+def chat(argv):
+    import argparse
+    import time
+    ap = argparse.ArgumentParser(prog="cdsp-qwen chat")
+    ap.add_argument("-m", "--model")
+    ap.add_argument("-t", "--think", action="store_true", help="let the model think first")
+    ap.add_argument("-g", "--greedy", action="store_true")
+    ap.add_argument("-n", "--max-tokens", type=int, default=1024)
+    ap.add_argument("-c", "--ctx", type=int, default=4096, help="context length (KV cache)")
+    ap.add_argument("-s", "--system")
+    ap.add_argument("-q", "--quiet", action="store_true", help="no speed line")
+    ap.add_argument("prompt", nargs="*")
+    a = ap.parse_args(argv)
+    from transformers import AutoTokenizer
+    name = pick_model(a.model)
+    m = Model(name, a.ctx)
+    tok = AutoTokenizer.from_pretrained(m.dir)
+    np = m.np
+    stop = {tok.eos_token_id, tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")} - {None}
+    temp, top_k, top_p = (0.6, 20, 0.95) if a.think else (0.7, 20, 0.8)
+    msgs = [{"role": "system", "content": a.system}] if a.system else []
+    interactive = not a.prompt
+    if interactive:
+        print(f"[{name} on the {'CPU (CDSP_LLM_CPU)' if m.on_cpu else 'DSP'}; empty line or Ctrl-D quits, /reset starts over]")
+    while True:
+        if interactive:
+            try:
+                q = input("\n> ").strip()
+            except EOFError:
+                break
+            if not q:
+                break
+            if q == "/reset":
+                msgs = msgs[:1] if a.system else []
+                continue
+        else:
+            q = " ".join(a.prompt)
+        msgs.append({"role": "user", "content": q})
+        ids = tok.apply_chat_template(msgs, add_generation_prompt=True, enable_thinking=a.think, tokenize=True)
+        if not isinstance(ids, list):
+            ids = ids["input_ids"]
+        todo = m.rewind(list(ids))
+        s0, t0 = m.stats(), time.time()
+        logits = m.feed(todo)
+        t1 = time.time()
+        out, shown, n = [], "", 0
+        while n < a.max_tokens:
+            t = sample(np, logits, a.greedy, temp, top_k, top_p)
+            if t in stop:
+                break
+            out.append(t)
+            n += 1
+            text = tok.decode(out, skip_special_tokens=False)
+            if not text.endswith("�"):
+                print(text[len(shown):], end="", flush=True)
+                shown = text
+            if m.pos >= m.ctx - 1:
+                print("\n[context is full]")
+                break
+            logits = m.feed([t])
+        t2 = time.time()
+        print()
+        s1 = m.stats()
+        if not a.quiet:
+            busy = s1[1] - s0[1]
+            print(f"[prompt {len(todo)} tokens {len(todo) / max(t1 - t0, 1e-9):.1f} tok/s, answer {n} tokens "
+                  f"{n / max(t2 - t1, 1e-9):.1f} tok/s; DSP busy {busy:.1f} s of {t2 - t0:.1f} s, "
+                  f"{int(s1[2] - s0[2])} DSP calls]", file=sys.stderr)
+        msgs.append({"role": "assistant", "content": tok.decode(out, skip_special_tokens=True)})
+        if not interactive:
+            break
+
+
+def ppl(argv):
+    import argparse
+    import time
+    ap = argparse.ArgumentParser(prog="cdsp-qwen ppl")
+    ap.add_argument("-m", "--model")
+    ap.add_argument("-n", type=int, default=128, help="tokens to score")
+    ap.add_argument("file", nargs="?")
+    a = ap.parse_args(argv)
+    from transformers import AutoTokenizer
+    text = open(a.file).read() if a.file else (
+        "The Moon is Earth's only natural satellite. It orbits at an average distance of 384,400 km, about 30 times "
+        "the diameter of Earth. Tidal forces between Earth and the Moon have synchronized the Moon's orbital period "
+        "with its rotation period at 29.5 Earth days, causing the same side of the Moon to always face Earth. The "
+        "Moon's gravitational pull, and to a lesser extent the Sun's, are the main drivers of Earth's tides. In "
+        "geophysical terms, the Moon is a planetary-mass object or satellite planet. Its mass is 1.2% that of the "
+        "Earth, and its diameter is 3,474 km, roughly one-quarter of Earth's.")
+    m = Model(pick_model(a.model), 4096)
+    tok = AutoTokenizer.from_pretrained(m.dir)
+    np = m.np
+    ids = tok(text)["input_ids"][: a.n + 1]
+    nll, t0 = 0.0, time.time()
+    for i in range(len(ids) - 1):
+        lg = m.feed([ids[i]]).astype(np.float64)
+        mx = lg.max()
+        nll += np.log(np.exp(lg - mx).sum()) + mx - lg[ids[i + 1]]
+    n = len(ids) - 1
+    dt = time.time() - t0
+    st = m.stats()
+    print(f"perplexity {np.exp(nll / n):.4f} over {n} tokens ({n / dt:.1f} tok/s, {'CPU' if m.on_cpu else 'DSP'}); "
+          f"per token: matmul calls {st[0] / n * 1e3:.1f} ms (DSP busy {st[1] / n * 1e3:.1f} ms, {st[2] / n:.0f} calls), "
+          f"attention {st[3] / n * 1e3:.1f} ms (prep {st[6] / n * 1e3:.1f}), scaling {st[5] / n * 1e3:.1f} ms, forward {st[4] / n * 1e3:.1f} ms, total {dt / n * 1e3:.1f} ms")
+
+
+def container_main(argv):
+    cmd = argv[0] if argv else "get"
+    if cmd == "get" or "/" in cmd:
+        rest = [a for a in (argv[1:] if cmd == "get" else argv) if a != "--keep"]
+        convert(rest[0] if rest else DEFAULT_REPO, keep="--keep" in argv)
+    elif cmd == "chat":
+        chat(argv[1:])
+    elif cmd == "ppl":
+        ppl(argv[1:])
+    elif cmd == "list":
+        for d in sorted(os.listdir(MODELS)):
+            f = os.path.join(MODELS, d, "model.cdsp")
+            if d.endswith("-cdsp") and os.path.exists(f):
+                print(f"{d[:-5]:32s} {os.path.getsize(f) / 2**30:.2f} GB")
+    else:
+        print(__doc__)
+        sys.exit(0 if cmd in ("-h", "--help", "help") else 1)
+
+
+if __name__ == "__main__":
+    if os.environ.get("CDSP_QWEN_IN_DOCKER"):
+        container_main(sys.argv[1:])
+    elif len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__)
+    else:
+        host_main(sys.argv[1:])

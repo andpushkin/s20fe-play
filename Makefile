@@ -157,7 +157,7 @@ install-debs:
 
 # ---------- compute DSP (FastRPC) ----------
 # qualcomm/fastrpc and cdsp-hello for the phone (for the s20fe-cdsp package)
-$(CDSP_RT): scripts/cdsp-build.sh $(wildcard tools/cdsp/*.c)
+$(CDSP_RT): scripts/cdsp-build.sh $(wildcard tools/cdsp/*.c) $(wildcard tools/cdsp-llm/*.c tools/cdsp-llm/build.sh tools/cdsp-llm/cdsp-qwen)
 	./scripts/cdsp-build.sh
 
 cdsp:

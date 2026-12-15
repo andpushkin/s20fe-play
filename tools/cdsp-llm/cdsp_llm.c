@@ -1,0 +1,778 @@
+/* cdsp-llm: the CPU side. Runs a Qwen (Qwen2.5 / Qwen3 dense) model with every matrix
+ * multiplication on the SM8250 compute DSP (cdsp_llm_skel.c) and the rest on the CPU:
+ * RMSNorm, RoPE, attention with an fp16 KV cache, SwiGLU.
+ * The weight format is described in cdsp_llm_skel.c; cdsp-qwen writes the model file and
+ * drives this library through ctypes (tokenizer, chat template, sampling).
+ *
+ * CDSP_LLM_CPU=1 runs the same integer matrix math on the CPU instead (for checks). */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <arm_neon.h>
+#include "remote.h"
+#include "rpcmem.h"
+
+#define VEC_PER_PAIR 17
+#define PAIR_BYTES (VEC_PER_PAIR * 128)
+#define MAX_M 32                 /* tokens per DSP call */
+#define CHUNK_MAX (512u << 20)   /* rpcmem buffers (one DSP mapping each) */
+#define ACC_TO_FLOAT (65536.0 / (65535.0 * 8191.0))
+
+static int fail(char *err, int errlen, const char *fmt, ...);
+static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+
+/* ---------------- DSP session ---------------- */
+
+struct mm_args { uint32_t wva, nblk, m, t0, t1, pad[3]; };
+
+static remote_handle64 dsp_h;
+static int use_cpu;
+
+static int dsp_open(char *err, int errlen)
+{
+	const char *e = getenv("CDSP_LLM_CPU");
+	use_cpu = e && *e && *e != '0';
+	if (use_cpu || dsp_h) return 0;
+	struct remote_rpc_control_unsigned_module u = { .domain = 3 /* CDSP */, .enable = 1 };
+	remote_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &u, sizeof u);
+	int r = remote_handle64_open("file:///libcdsp_llm_skel.so?cdsp_llm_skel_handle_invoke&_modver=1.0&_dom=cdsp", &dsp_h);
+	if (r) {
+		snprintf(err, errlen, "cannot open the DSP module (0x%x): is the cDSP running "
+		         "(systemctl status s20fe-cdsp) and DSP_LIBRARY_PATH set?", r);
+		dsp_h = 0;
+		return -1;
+	}
+	rpcmem_init();
+	return 0;
+}
+
+/* ---------------- quantized matrices ---------------- */
+
+struct qmat {
+	uint32_t n, k, ntiles, nblk;
+	uint32_t va;           /* DSP address of the stream */
+	const uint8_t *cpu;    /* the same stream, CPU address */
+	float *rs;             /* row scales, n */
+};
+
+struct stats { double dsp_wall, dsp_busy, cpu_mm; long calls; };
+
+/* activations of M tokens: xq int8[M][K], aux = x8 int32[M][nblk] then tau int32[M][nblk] */
+static void quant_act(int M, int K, const float *x, int8_t *xq, int32_t *aux, float *T)
+{
+	const int nblk = K / 64;
+	int32_t *x8 = aux, *tau = aux + M * nblk;
+	for (int m = 0; m < M; m++) {
+		const float *xm = x + (size_t)m * K;
+		float amax[nblk], tmax = 0;
+		for (int b = 0; b < nblk; b++) {
+			float a = 0;
+			for (int i = 0; i < 64; i++) a = fmaxf(a, fabsf(xm[b * 64 + i]));
+			amax[b] = a / 127;
+			tmax = fmaxf(tmax, amax[b]);
+		}
+		T[m] = tmax;
+		for (int b = 0; b < nblk; b++) {
+			int t = tmax > 0 ? (int)lrintf(amax[b] / tmax * 8191) : 0;
+			float tq = tmax * t / 8191, inv = tq > 0 ? 1 / tq : 0;
+			int s = 0;
+			for (int i = 0; i < 64; i++) {
+				int q = (int)lrintf(xm[b * 64 + i] * inv);
+				q = q > 127 ? 127 : q < -127 ? -127 : q;
+				xq[(size_t)m * K + b * 64 + i] = (int8_t)q;
+				s += q;
+			}
+			x8[m * nblk + b] = 8 * s;
+			tau[m * nblk + b] = t;
+		}
+	}
+}
+
+/* The DSP kernel's integer math on the CPU (same results, bit for bit). */
+static void cpu_matmul(const struct qmat *w, const struct mm_args *a, const int8_t *xq, const int32_t *aux, int32_t *y)
+{
+	const uint32_t nbp = a->nblk / 2, K = a->nblk * 64;
+	const int32_t *x8 = aux, *tau = aux + a->m * a->nblk;
+	for (uint32_t t = a->t0; t < a->t1; t++)
+		for (uint32_t m = 0; m < a->m; m++)
+			for (int i = 0; i < 32; i++) {
+				int32_t acc = 0;
+				for (uint32_t bp = 0; bp < nbp; bp++) {
+					const uint8_t *pp = w->cpu + ((size_t)t * nbp + bp) * PAIR_BYTES;
+					uint32_t sw; memcpy(&sw, pp + 16 * 128 + 4 * i, 4);
+					for (int h = 0; h < 2; h++) {
+						uint32_t b = 2 * bp + h;
+						int32_t p = 0;
+						for (int j = 0; j < 8; j++)
+							for (int k = 0; k < 4; k++) {
+								uint8_t v = pp[(h * 8 + j) * 128 + 4 * i + k];
+								const int8_t *xb = xq + (size_t)m * K + b * 64 + 8 * j;
+								p += (v & 15) * xb[k] + (v >> 4) * xb[4 + k];
+							}
+						int64_t tt = (int64_t)(int32_t)((p - x8[m * a->nblk + b]) * tau[m * a->nblk + b]);
+						int64_t v = (tt * (h ? sw >> 16 : sw & 0xffff)) >> 16;
+						int64_t s = (int64_t)acc + v;
+						acc = s > INT32_MAX ? INT32_MAX : s < INT32_MIN ? INT32_MIN : (int32_t)s;
+					}
+				}
+				y[((size_t)(t - a->t0) * a->m + m) * 32 + i] = acc;
+			}
+}
+
+/* Poll mode (default): each lane is a DSP thread that waits on a mailbox in shared memory,
+ * kept running by a CPU thread with one long FastRPC call (it returns after IDLE_MS without
+ * work and starts again on demand). RPC mode (CDSP_LLM_RPC=1): one FastRPC call per product. */
+struct mbox {
+	volatile uint32_t seq; uint32_t cmd;
+	struct mm_args a;
+	uint32_t xq, aux, y, pad0[19];
+	volatile uint32_t done; int32_t ret;
+	uint64_t ticks; uint32_t ncmd, pad1[27];
+};
+_Static_assert(sizeof(struct mbox) == 256, "mailbox layout");
+enum { CMD_QUIT = 0, CMD_MATMUL = 1, CMD_PING = 2 };
+#define IDLE_MS 200
+
+struct engine;
+struct lane {
+	struct engine *E;
+	struct mbox *mb; uint32_t mb_va;
+	pthread_t th; int started;
+	pthread_mutex_t mu; pthread_cond_t cv; int quit, rpc_err;
+};
+
+enum { MODE_CPU, MODE_RPC, MODE_POLL };
+struct engine {
+	int mode, nl;
+	struct lane lanes[8];
+	struct stats st;
+	void *shm; size_t shm_len; uint64_t shm_va;
+	int8_t *xq; int32_t *aux, *y; float *T;
+	uint32_t xq_va, aux_va, y_va;
+};
+
+static void *lane_server(void *arg)
+{
+	struct lane *ln = arg;
+	for (;;) {
+		pthread_mutex_lock(&ln->mu);
+		while (!ln->quit && ln->mb->seq == ln->mb->done) pthread_cond_wait(&ln->cv, &ln->mu);
+		int q = ln->quit && ln->mb->seq == ln->mb->done;
+		pthread_mutex_unlock(&ln->mu);
+		if (q) break;
+		uint32_t in[2] = { ln->mb_va, IDLE_MS };
+		remote_arg ra[1] = { { .buf = { in, sizeof in } } };
+		int r = remote_handle64_invoke(dsp_h, REMOTE_SCALARS_MAKE(3, 1, 0), ra);
+		if (r) {                    /* unblock the waiter with the error */
+			ln->rpc_err = r;
+			ln->mb->ret = r;
+			__atomic_store_n(&ln->mb->done, ln->mb->seq, __ATOMIC_RELEASE);
+			usleep(1000);
+		}
+	}
+	return 0;
+}
+
+static void lane_post(struct lane *ln, uint32_t cmd, const struct mm_args *a)
+{
+	struct engine *E = ln->E;
+	ln->mb->cmd = cmd;
+	if (a) ln->mb->a = *a;
+	ln->mb->xq = E->xq_va; ln->mb->aux = E->aux_va;
+	ln->mb->y = a ? E->y_va + (uint32_t)((size_t)a->t0 * a->m * 128) : 0;
+	__atomic_store_n(&ln->mb->seq, ln->mb->seq + 1, __ATOMIC_RELEASE);
+	pthread_mutex_lock(&ln->mu); pthread_cond_signal(&ln->cv); pthread_mutex_unlock(&ln->mu);
+}
+
+static int lane_wait(struct lane *ln, double *busy)
+{
+	const uint32_t s = ln->mb->seq;
+	/* Spin: sleeping here lets the governor lower the clock of this core, which then makes
+	 * the CPU work between products (attention, norms) several times slower. Only waits
+	 * longer than 5 ms (very long prompts) sleep. */
+	long spins = 0;
+	double t0 = 0;
+	while (__atomic_load_n(&ln->mb->done, __ATOMIC_ACQUIRE) != s) {
+		__asm__ volatile("yield");
+		if (++spins % 4096 == 0) {
+			if (!t0) t0 = now();
+			else if (now() - t0 > 0.005) usleep(100);
+		}
+	}
+	if (busy) *busy = ln->mb->ticks / 19.2e6;
+	return ln->mb->ret;
+}
+
+/* shared memory: [mailboxes 4 KiB][xq][aux][y], all mapped into the DSP once */
+static int engine_init(struct engine *E, size_t kmax, size_t ymax, int lanes, char *err, int errlen)
+{
+	memset(E, 0, sizeof *E);
+	const char *e = getenv("CDSP_LLM_RPC");
+	E->mode = use_cpu ? MODE_CPU : (e && *e && *e != '0') ? MODE_RPC : MODE_POLL;
+	E->nl = E->mode == MODE_POLL ? (lanes < 1 ? 1 : lanes > 8 ? 8 : lanes) : 1;
+	size_t xq_len = (MAX_M * kmax + 4095) & ~4095ul, aux_len = (8 * MAX_M * (kmax / 64) + 4095) & ~4095ul;
+	size_t y_len = (4 * ymax + 4095) & ~4095ul;
+	E->shm_len = 4096 + xq_len + aux_len + y_len;
+	E->shm = use_cpu ? aligned_alloc(4096, E->shm_len) : rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)E->shm_len);
+	if (!E->shm) return fail(err, errlen, "cannot allocate the shared buffers");
+	memset(E->shm, 0, E->shm_len);
+	if (!use_cpu && remote_mmap64(rpcmem_to_fd(E->shm), 0, (uintptr_t)E->shm, E->shm_len, &E->shm_va))
+		return fail(err, errlen, "cannot map the shared buffers into the DSP");
+	E->xq = (int8_t *)E->shm + 4096; E->aux = (int32_t *)((uint8_t *)E->xq + xq_len); E->y = (int32_t *)((uint8_t *)E->aux + aux_len);
+	E->xq_va = (uint32_t)E->shm_va + 4096; E->aux_va = E->xq_va + xq_len; E->y_va = E->aux_va + aux_len;
+	E->T = malloc(sizeof(float) * MAX_M);
+	if (E->mode != MODE_POLL) return 0;
+	for (int i = 0; i < E->nl; i++) {      /* one at a time: concurrent first calls are not reliable */
+		struct lane *ln = &E->lanes[i];
+		ln->E = E; ln->mb = (struct mbox *)E->shm + i; ln->mb_va = (uint32_t)E->shm_va + i * 256;
+		pthread_mutex_init(&ln->mu, 0); pthread_cond_init(&ln->cv, 0);
+		pthread_create(&ln->th, 0, lane_server, ln); ln->started = 1;
+		lane_post(ln, CMD_PING, 0);
+		if (lane_wait(ln, 0)) return fail(err, errlen, "the DSP does not answer (lane %d: 0x%x)", i, ln->rpc_err);
+	}
+	return 0;
+}
+
+static void engine_free(struct engine *E)
+{
+	for (int i = 0; i < E->nl; i++) {
+		struct lane *ln = &E->lanes[i];
+		if (!ln->started) continue;
+		pthread_mutex_lock(&ln->mu); ln->quit = 1; pthread_mutex_unlock(&ln->mu);
+		lane_post(ln, CMD_QUIT, 0);
+		lane_wait(ln, 0);
+		pthread_join(ln->th, 0);
+	}
+	if (E->shm_va) remote_munmap64(E->shm_va, E->shm_len);
+	if (E->shm) { if (use_cpu) free(E->shm); else rpcmem_free(E->shm); }
+	free(E->T);
+	memset(E, 0, sizeof *E);
+}
+
+static int rpc_matmul(struct engine *E, const struct mm_args *a, double *busy)
+{
+	uint64_t ticks = 0;
+	size_t K = a->nblk * 64;
+	remote_arg ra[5] = {
+		{ .buf = { (void *)a, sizeof *a } },
+		{ .buf = { E->xq, a->m * K } },
+		{ .buf = { E->aux, (size_t)a->m * a->nblk * 8 } },
+		{ .buf = { E->y + (size_t)a->t0 * a->m * 32, (size_t)(a->t1 - a->t0) * a->m * 128 } },
+		{ .buf = { &ticks, sizeof ticks } },
+	};
+	int r = remote_handle64_invoke(dsp_h, REMOTE_SCALARS_MAKE(2, 3, 2), ra);
+	*busy = ticks / 19.2e6;
+	return r;
+}
+
+/* y[M][N] (row stride ldy) = x[M][K] * W^T; M <= MAX_M */
+static int qmat_mul(struct engine *E, const struct qmat *w, int M, const float *x, float *y, size_t ldy)
+{
+	double t0 = now(), busy = 0;
+	int r = 0;
+	quant_act(M, w->k, x, E->xq, E->aux, E->T);
+	if (E->mode == MODE_CPU) {
+		struct mm_args a = { 0, w->nblk, (uint32_t)M, 0, w->ntiles, {0} };
+		cpu_matmul(w, &a, E->xq, E->aux, E->y);
+		E->st.calls++;
+	} else if (E->mode == MODE_RPC) {
+		struct mm_args a = { w->va, w->nblk, (uint32_t)M, 0, w->ntiles, {0} };
+		r = rpc_matmul(E, &a, &busy);
+		E->st.calls++;
+	} else {
+		/* one token is limited by memory bandwidth: 2 lanes are best; batches by compute: all */
+		int nl = M <= 2 && E->nl > 2 ? 2 : E->nl;
+		while (nl > 1 && (int)w->ntiles < nl * 8) nl--;     /* small matrices: fewer lanes */
+		uint32_t per = (w->ntiles + nl - 1) / nl;
+		for (int i = 0; i < nl; i++) {
+			uint32_t a0 = i * per, a1 = a0 + per > w->ntiles ? w->ntiles : a0 + per;
+			struct mm_args a = { w->va, w->nblk, (uint32_t)M, a0, a1 > a0 ? a1 : a0, {0} };
+			lane_post(&E->lanes[i], CMD_MATMUL, &a);
+		}
+		for (int i = 0; i < nl; i++) {
+			double b = 0;
+			int ri = lane_wait(&E->lanes[i], &b);
+			if (ri) r = ri;
+			if (b > busy) busy = b;
+		}
+		E->st.calls += nl;
+	}
+	double t1 = now();
+	E->st.dsp_wall += t1 - t0; E->st.dsp_busy += busy;
+	if (r) return r;
+	for (uint32_t t = 0; t < w->ntiles; t++)
+		for (int m = 0; m < M; m++) {
+			const int32_t *yt = E->y + ((size_t)t * M + m) * 32;
+			const float s = E->T[m] * (float)ACC_TO_FLOAT;
+			float *o = y + (size_t)m * ldy + t * 32;
+			const float *rs = w->rs + t * 32;
+			const uint32_t nr = w->n - t * 32 < 32 ? w->n - t * 32 : 32;
+			for (uint32_t i = 0; i < nr; i++) o[i] = yt[i] * rs[i] * s;
+		}
+	E->st.cpu_mm += now() - t1;
+	return 0;
+}
+
+/* one row of a quantized matrix as floats (the embedding lookup) */
+static void qmat_row(const struct qmat *w, uint32_t r, float *out)
+{
+	const uint32_t t = r / 32, i = r % 32, nbp = w->nblk / 2;
+	for (uint32_t bp = 0; bp < nbp; bp++) {
+		const uint8_t *pp = w->cpu + ((size_t)t * nbp + bp) * PAIR_BYTES;
+		uint32_t sw; memcpy(&sw, pp + 16 * 128 + 4 * i, 4);
+		for (int h = 0; h < 2; h++) {
+			float s = w->rs[r] * (h ? sw >> 16 : sw & 0xffff) / 65535.0f;
+			for (int j = 0; j < 8; j++)
+				for (int k = 0; k < 4; k++) {
+					uint8_t v = pp[(h * 8 + j) * 128 + 4 * i + k];
+					float *o = out + bp * 128 + h * 64 + 8 * j;
+					o[k] = s * ((v & 15) - 8);
+					o[4 + k] = s * ((v >> 4) - 8);
+				}
+		}
+	}
+}
+
+/* ---------------- the model ---------------- */
+
+struct cl_config {
+	int32_t hidden, layers, heads, kv_heads, head_dim, inter, vocab, ctx;
+	int32_t qk_norm, qkv_bias, tied, lanes, threads, pad;
+	float eps, theta;
+};
+
+enum { T_EMBED, T_LMHEAD, T_FINAL_NORM, T_ATTN_NORM, T_FFN_NORM, T_QKV, T_QKV_BIAS, T_Q_NORM, T_K_NORM,
+       T_O, T_GU, T_DOWN, T_COUNT };
+
+struct cl_tensor {
+	int32_t kind, layer;
+	uint64_t offset, size;    /* q4: the weight stream; f32: the data */
+	uint64_t offset2;         /* q4: row scales (n floats) */
+	int32_t n, k;
+};
+
+struct layer {
+	float *attn_norm, *ffn_norm, *qkv_bias, *q_norm, *k_norm;
+	struct qmat qkv, o, gu, down;
+};
+
+struct chunk { void *p; size_t len; uint64_t va; };
+
+struct model {
+	struct cl_config c;
+	struct layer *L;
+	struct qmat embed, lmhead;
+	float *final_norm;
+	struct chunk chunks[64]; int nchunks;
+	__fp16 *kc, *vc;          /* [layer][kv_head][ctx][head_dim]: each head's positions are contiguous */
+	float *rope_cos, *rope_sin; /* [ctx][head_dim / 2] */
+	float *x, *xn, *qkv, *att, *gu, *act, *tmp, *scores;
+	struct engine E;
+	double t_attn, t_other, t_prep;
+};
+
+static int fail(char *err, int errlen, const char *fmt, ...)
+{
+	va_list ap; va_start(ap, fmt); vsnprintf(err, errlen, fmt, ap); va_end(ap);
+	return -1;
+}
+
+static int read_at(int fd, void *dst, size_t len, uint64_t off)
+{
+	uint8_t *p = dst;
+	while (len) {
+		ssize_t r = pread(fd, p, len > (1u << 30) ? (1u << 30) : len, off);
+		if (r <= 0) return -1;
+		p += r; len -= r; off += r;
+	}
+	return 0;
+}
+
+static float *load_f32(int fd, const struct cl_tensor *t)
+{
+	float *p = malloc(t->size);
+	if (p && read_at(fd, p, t->size, t->offset)) { free(p); p = 0; }
+	return p;
+}
+
+void cl_free(void *mp);
+
+void *cl_load(const char *path, const struct cl_config *cfg, const struct cl_tensor *tens, int nt, char *err, int errlen)
+{
+	if (dsp_open(err, errlen)) return 0;
+	int fd = open(path, O_RDONLY);
+	if (fd < 0) { fail(err, errlen, "%s: %s", path, strerror(errno)); return 0; }
+	struct model *m = calloc(1, sizeof *m);
+	m->c = *cfg;
+	struct cl_config *c = &m->c;
+	m->L = calloc(c->layers, sizeof *m->L);
+
+	/* q4 streams go into DSP-mapped buffers, packed into chunks of up to CHUNK_MAX */
+	size_t chunk_need[64] = {0}; int ci = -1; size_t used = CHUNK_MAX + 1;
+	int where[1024];
+	if (nt > 1024) { fail(err, errlen, "too many tensors"); goto bad; }
+	for (int i = 0; i < nt; i++) {
+		where[i] = -1;
+		if (tens[i].offset2 == 0) continue;   /* f32 tensor */
+		size_t sz = (tens[i].size + 4095) & ~(size_t)4095;
+		if (used + sz > CHUNK_MAX) { if (++ci >= 64) { fail(err, errlen, "model too large"); goto bad; } used = 0; }
+		where[i] = ci; chunk_need[ci] += sz; used += sz;
+	}
+	m->nchunks = ci + 1;
+	for (int i = 0; i < m->nchunks; i++) {
+		struct chunk *ch = &m->chunks[i];
+		ch->len = chunk_need[i];
+		ch->p = use_cpu ? aligned_alloc(4096, ch->len) : rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)ch->len);
+		if (!ch->p) { fail(err, errlen, "cannot allocate %zu MB of DSP-shared memory", ch->len >> 20); goto bad; }
+		chunk_need[i] = 0;   /* now: fill offset */
+	}
+	for (int i = 0; i < nt; i++) {
+		const struct cl_tensor *t = &tens[i];
+		struct layer *ly = (t->layer >= 0 && t->layer < c->layers) ? &m->L[t->layer] : 0;
+		if (t->offset2 == 0) {
+			float *p = load_f32(fd, t);
+			if (!p) { fail(err, errlen, "cannot read tensor %d", i); goto bad; }
+			switch (t->kind) {
+			case T_FINAL_NORM: m->final_norm = p; break;
+			case T_ATTN_NORM: ly->attn_norm = p; break;
+			case T_FFN_NORM: ly->ffn_norm = p; break;
+			case T_QKV_BIAS: ly->qkv_bias = p; break;
+			case T_Q_NORM: ly->q_norm = p; break;
+			case T_K_NORM: ly->k_norm = p; break;
+			default: free(p);
+			}
+			continue;
+		}
+		struct qmat *q = t->kind == T_EMBED ? &m->embed : t->kind == T_LMHEAD ? &m->lmhead :
+		                 t->kind == T_QKV ? &ly->qkv : t->kind == T_O ? &ly->o :
+		                 t->kind == T_GU ? &ly->gu : t->kind == T_DOWN ? &ly->down : 0;
+		if (!q || t->k % 128 || t->n <= 0) { fail(err, errlen, "bad q4 tensor %d (kind %d)", i, t->kind); goto bad; }
+		struct chunk *ch = &m->chunks[where[i]];
+		size_t off = chunk_need[where[i]];
+		chunk_need[where[i]] += (t->size + 4095) & ~(size_t)4095;
+		q->n = t->n; q->k = t->k; q->ntiles = (t->n + 31) / 32; q->nblk = t->k / 64;
+		if ((uint64_t)q->ntiles * (q->nblk / 2) * PAIR_BYTES != t->size) { fail(err, errlen, "tensor %d: size mismatch", i); goto bad; }
+		q->cpu = (uint8_t *)ch->p + off;
+		if (read_at(fd, (void *)q->cpu, t->size, t->offset)) { fail(err, errlen, "cannot read tensor %d", i); goto bad; }
+		q->rs = malloc(sizeof(float) * t->n);
+		if (read_at(fd, q->rs, sizeof(float) * t->n, t->offset2)) { fail(err, errlen, "cannot read scales %d", i); goto bad; }
+		q->va = (uint32_t)off;   /* relative until mapped */
+	}
+	/* map each chunk into the DSP once */
+	for (int i = 0; i < m->nchunks && !use_cpu; i++) {
+		struct chunk *ch = &m->chunks[i];
+		int r = remote_mmap64(rpcmem_to_fd(ch->p), 0 /* FASTRPC_MAP_STATIC */, (uintptr_t)ch->p, ch->len, &ch->va);
+		if (r) { ch->va = 0; fail(err, errlen, "cannot map %zu MB into the DSP (0x%x): the model is too large, or killed "
+		         "programs left mappings behind (restart the DSP, see README)", ch->len >> 20, r); goto bad; }
+	}
+	for (int i = 0; i < nt; i++) {
+		if (where[i] < 0) continue;
+		const struct cl_tensor *t = &tens[i];
+		struct layer *ly = (t->layer >= 0 && t->layer < c->layers) ? &m->L[t->layer] : 0;
+		struct qmat *q = t->kind == T_EMBED ? &m->embed : t->kind == T_LMHEAD ? &m->lmhead :
+		                 t->kind == T_QKV ? &ly->qkv : t->kind == T_O ? &ly->o :
+		                 t->kind == T_GU ? &ly->gu : &ly->down;
+		q->va += (uint32_t)m->chunks[where[i]].va;
+	}
+	close(fd); fd = -1;
+	if (c->tied) m->lmhead = m->embed;
+	for (int l = 0; l < c->layers; l++)
+		if (!m->L[l].attn_norm || !m->L[l].ffn_norm || !m->L[l].qkv.cpu || !m->L[l].o.cpu || !m->L[l].gu.cpu || !m->L[l].down.cpu ||
+		    (c->qk_norm && (!m->L[l].q_norm || !m->L[l].k_norm))) { fail(err, errlen, "layer %d is incomplete", l); goto bad; }
+	if (!m->embed.cpu || !m->lmhead.cpu || !m->final_norm) { fail(err, errlen, "model is incomplete"); goto bad; }
+
+	/* KV cache, RoPE tables, scratch */
+	const int hd = c->head_dim, kvd = c->kv_heads * hd, qd = c->heads * hd, H = c->hidden;
+	m->kc = calloc((size_t)c->layers * c->ctx * kvd, sizeof(__fp16));
+	m->vc = calloc((size_t)c->layers * c->ctx * kvd, sizeof(__fp16));
+	m->rope_cos = malloc(sizeof(float) * c->ctx * hd / 2);
+	m->rope_sin = malloc(sizeof(float) * c->ctx * hd / 2);
+	if (!m->kc || !m->vc || !m->rope_cos || !m->rope_sin) { fail(err, errlen, "out of memory for a context of %d", c->ctx); goto bad; }
+	for (int p = 0; p < c->ctx; p++)
+		for (int i = 0; i < hd / 2; i++) {
+			double a = p * pow(c->theta, -2.0 * i / hd);
+			m->rope_cos[p * hd / 2 + i] = cos(a); m->rope_sin[p * hd / 2 + i] = sin(a);
+		}
+	size_t kmax = H > c->inter ? H : c->inter;
+	m->x = malloc(sizeof(float) * MAX_M * H);
+	m->xn = malloc(sizeof(float) * MAX_M * kmax);
+	m->qkv = malloc(sizeof(float) * MAX_M * (qd + 2 * kvd));
+	m->att = malloc(sizeof(float) * MAX_M * qd);
+	m->gu = malloc(sizeof(float) * MAX_M * 2 * c->inter);
+	m->act = malloc(sizeof(float) * MAX_M * c->inter);
+	m->tmp = malloc(sizeof(float) * MAX_M * H);
+	m->scores = malloc(sizeof(float) * (c->threads > 0 ? c->threads : 1) * 4 * c->ctx);
+	size_t nmax = 2 * (size_t)c->inter;           /* widest product for MAX_M tokens (rounded to tiles) */
+	if ((size_t)qd + 2 * kvd > nmax) nmax = qd + 2 * kvd;
+	if ((size_t)H > nmax) nmax = H;
+	size_t ymax = ((nmax + 31) & ~31ul) * MAX_M, yhead = ((size_t)c->vocab + 31) & ~31ul;   /* lm head: 1 token */
+	if (yhead > ymax) ymax = yhead;
+	if (engine_init(&m->E, kmax, ymax, c->lanes, err, errlen)) goto bad;
+	return m;
+bad:
+	if (fd >= 0) close(fd);
+	cl_free(m);
+	return 0;
+}
+
+void cl_free(void *mp)
+{
+	struct model *m = mp;
+	if (!m) return;
+	engine_free(&m->E);
+	for (int i = 0; i < m->nchunks; i++) {
+		if (m->chunks[i].va) remote_munmap64(m->chunks[i].va, m->chunks[i].len);
+		if (m->chunks[i].p) { if (use_cpu) free(m->chunks[i].p); else rpcmem_free(m->chunks[i].p); }
+	}
+	free(m->L); free(m->kc); free(m->vc); free(m->rope_cos); free(m->rope_sin);
+	free(m->x); free(m->xn); free(m->qkv); free(m->att); free(m->gu); free(m->act); free(m->tmp); free(m->scores);
+	free(m);
+}
+
+static void rmsnorm(float *o, const float *x, const float *w, int n, float eps)
+{
+	float s = 0;
+	for (int i = 0; i < n; i++) s += x[i] * x[i];
+	s = 1.0f / sqrtf(s / n + eps);
+	for (int i = 0; i < n; i++) o[i] = x[i] * s * w[i];
+}
+
+static void rope(float *v, const float *cs, const float *sn, int hd)
+{
+	const int h = hd / 2;
+	for (int i = 0; i < h; i++) {
+		float a = v[i], b = v[i + h];
+		v[i] = a * cs[i] - b * sn[i];
+		v[i + h] = b * cs[i] + a * sn[i];
+	}
+}
+
+/* NEON: q (fp32) . k (fp16), and o += w * v (fp16); n is a multiple of 8 */
+static inline float dot_f16(const float *q, const __fp16 *k, int n)
+{
+	float32x4_t a0 = vdupq_n_f32(0), a1 = vdupq_n_f32(0);
+	for (int i = 0; i < n; i += 8) {
+		float16x8_t kh = vld1q_f16(k + i);
+		a0 = vfmaq_f32(a0, vld1q_f32(q + i), vcvt_f32_f16(vget_low_f16(kh)));
+		a1 = vfmaq_f32(a1, vld1q_f32(q + i + 4), vcvt_high_f32_f16(kh));
+	}
+	return vaddvq_f32(vaddq_f32(a0, a1));
+}
+
+static inline void axpy_f16(float *o, float w, const __fp16 *v, int n)
+{
+	const float32x4_t wv = vdupq_n_f32(w);
+	for (int i = 0; i < n; i += 8) {
+		float16x8_t vh = vld1q_f16(v + i);
+		vst1q_f32(o + i, vfmaq_f32(vld1q_f32(o + i), wv, vcvt_f32_f16(vget_low_f16(vh))));
+		vst1q_f32(o + i + 4, vfmaq_f32(vld1q_f32(o + i + 4), wv, vcvt_high_f32_f16(vh)));
+	}
+}
+
+struct att_job { struct model *m; int l, n, pos, h0, h1; float *sc; };
+
+static void *attend(void *arg)
+{
+	struct att_job *j = arg;
+	struct model *m = j->m; const struct cl_config *c = &m->c;
+	const int hd = c->head_dim, kvd = c->kv_heads * hd, qd = c->heads * hd, grp = c->heads / c->kv_heads;
+	const float scale = 1.0f / sqrtf(hd);
+	const __fp16 *kc = m->kc + (size_t)j->l * c->ctx * kvd, *vc = m->vc + (size_t)j->l * c->ctx * kvd;
+	for (int t = 0; t < j->n; t++) {
+		const int len = j->pos + t + 1;
+		for (int h = j->h0; h < j->h1; h++) {
+			const float *q = m->qkv + (size_t)t * (qd + 2 * kvd) + h * hd;
+			const int kh = h / grp;
+			float mx = -INFINITY;
+			for (int p = 0; p < len; p++) {
+				const float s = dot_f16(q, kc + ((size_t)kh * c->ctx + p) * hd, hd) * scale;
+				j->sc[p] = s; if (s > mx) mx = s;
+			}
+			float sum = 0;
+			for (int p = 0; p < len; p++) { j->sc[p] = expf(j->sc[p] - mx); sum += j->sc[p]; }
+			float *o = m->att + (size_t)t * qd + h * hd;
+			for (int i = 0; i < hd; i++) o[i] = 0;
+			const float inv = 1.0f / sum;
+			for (int p = 0; p < len; p++) axpy_f16(o, j->sc[p] * inv, vc + ((size_t)kh * c->ctx + p) * hd, hd);
+		}
+	}
+	return 0;
+}
+
+/* n tokens at positions pos..pos+n-1 (n <= MAX_M); logits of the last one (if logits) */
+static int forward_chunk(struct model *m, const int32_t *tok, int n, int pos, float *logits)
+{
+	const struct cl_config *c = &m->c;
+	const int H = c->hidden, hd = c->head_dim, kvd = c->kv_heads * hd, qd = c->heads * hd, I = c->inter;
+	const int qkvd = qd + 2 * kvd;
+	int r;
+	double t0 = now();
+	for (int t = 0; t < n; t++) qmat_row(&m->embed, tok[t], m->x + (size_t)t * H);
+	for (int l = 0; l < c->layers; l++) {
+		struct layer *ly = &m->L[l];
+		for (int t = 0; t < n; t++) rmsnorm(m->xn + (size_t)t * H, m->x + (size_t)t * H, ly->attn_norm, H, c->eps);
+		if ((r = qmat_mul(&m->E, &ly->qkv, n, m->xn, m->qkv, qkvd))) return r;
+		double ta = now();
+		for (int t = 0; t < n; t++) {
+			float *v = m->qkv + (size_t)t * qkvd;
+			const int p = pos + t;
+			if (ly->qkv_bias) for (int i = 0; i < qkvd; i++) v[i] += ly->qkv_bias[i];
+			for (int h = 0; h < c->heads + c->kv_heads; h++) {
+				float *hv = v + h * hd;
+				if (c->qk_norm) rmsnorm(hv, hv, h < c->heads ? ly->q_norm : ly->k_norm, hd, c->eps);
+				rope(hv, m->rope_cos + (size_t)p * hd / 2, m->rope_sin + (size_t)p * hd / 2, hd);
+			}
+			for (int kh = 0; kh < c->kv_heads; kh++) {
+				size_t o = (((size_t)l * c->kv_heads + kh) * c->ctx + p) * hd;
+				for (int i = 0; i < hd; i++) { m->kc[o + i] = v[qd + kh * hd + i]; m->vc[o + i] = v[qd + kvd + kh * hd + i]; }
+			}
+		}
+		double tb = now(); m->t_prep += tb - ta;
+		int nth = c->threads > 0 ? c->threads : 1;
+		if (nth > c->heads) nth = c->heads;
+		if ((long)n * (pos + n) * c->heads < 16384) nth = 1;    /* short contexts: threads cost more than they save */
+		pthread_t th[16]; struct att_job jobs[16];
+		for (int i = 0; i < nth; i++) {
+			jobs[i] = (struct att_job){ m, l, n, pos, c->heads * i / nth, c->heads * (i + 1) / nth, m->scores + (size_t)i * 4 * c->ctx };
+			if (i) pthread_create(&th[i], 0, attend, &jobs[i]);
+		}
+		attend(&jobs[0]);
+		for (int i = 1; i < nth; i++) pthread_join(th[i], 0);
+		m->t_attn += now() - ta;
+		if ((r = qmat_mul(&m->E, &ly->o, n, m->att, m->tmp, H))) return r;
+		for (size_t i = 0; i < (size_t)n * H; i++) m->x[i] += m->tmp[i];
+		for (int t = 0; t < n; t++) rmsnorm(m->xn + (size_t)t * H, m->x + (size_t)t * H, ly->ffn_norm, H, c->eps);
+		if ((r = qmat_mul(&m->E, &ly->gu, n, m->xn, m->gu, 2 * I))) return r;
+		for (int t = 0; t < n; t++) {
+			const float *g = m->gu + (size_t)t * 2 * I, *u = g + I;
+			float *a = m->act + (size_t)t * I;
+			for (int i = 0; i < I; i++) a[i] = g[i] / (1.0f + expf(-g[i])) * u[i];
+		}
+		if ((r = qmat_mul(&m->E, &ly->down, n, m->act, m->tmp, H))) return r;
+		for (size_t i = 0; i < (size_t)n * H; i++) m->x[i] += m->tmp[i];
+	}
+	if (logits) {
+		rmsnorm(m->xn, m->x + (size_t)(n - 1) * H, m->final_norm, H, c->eps);
+		if ((r = qmat_mul(&m->E, &m->lmhead, 1, m->xn, logits, c->vocab))) return r;
+	}
+	m->t_other += now() - t0;
+	return 0;
+}
+
+/* Feed n tokens starting at position pos; writes the last token's logits (vocab floats). */
+int cl_forward(void *mp, const int32_t *tok, int n, int pos, float *logits)
+{
+	struct model *m = mp;
+	if (pos < 0 || n < 1 || pos + n > m->c.ctx) return -2;
+	for (int i = 0; i < n; i += MAX_M) {
+		int k = n - i < MAX_M ? n - i : MAX_M;
+		int r = forward_chunk(m, tok + i, k, pos + i, i + k == n ? logits : 0);
+		if (r) return r;
+	}
+	return 0;
+}
+
+/* timing: [0] DSP call wall time, [1] DSP busy time, [2] calls, [3] attention (with [6]), [4] total,
+ * [5] result scaling, [6] attention preparation (bias, qk-norm, RoPE, KV cache) */
+void cl_stats(void *mp, double *out)
+{
+	struct model *m = mp;
+	out[0] = m->E.st.dsp_wall; out[1] = m->E.st.dsp_busy; out[2] = m->E.st.calls;
+	out[3] = m->t_attn; out[4] = m->t_other; out[5] = m->E.st.cpu_mm; out[6] = m->t_prep;
+}
+
+int cl_uses_cpu(void) { return use_cpu; }
+
+#ifdef CL_TEST
+/* Self-test: a random matrix, quantized like cdsp-qwen does, against the CPU integer path and floats. */
+int main(int argc, char **argv)
+{
+	int N = argc > 1 ? atoi(argv[1]) : 6144, K = argc > 2 ? atoi(argv[2]) : 2048, M = argc > 3 ? atoi(argv[3]) : 1;
+	int lanes = argc > 4 ? atoi(argv[4]) : 1, reps = 20;
+	char err[256];
+	if (dsp_open(err, sizeof err)) { fprintf(stderr, "%s\n", err); return 1; }
+	struct qmat w = { N, K, (N + 31) / 32, K / 64, 0, 0, 0 };
+	size_t sz = (size_t)w.ntiles * (w.nblk / 2) * PAIR_BYTES;
+	uint8_t *buf = use_cpu ? aligned_alloc(4096, (sz + 4095) & ~4095ul) : rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)sz);
+	float *W = malloc(sizeof(float) * N * K), *X = malloc(sizeof(float) * M * K), *Y = malloc(sizeof(float) * M * N);
+	w.rs = malloc(sizeof(float) * N);
+	srand(7);
+	for (size_t i = 0; i < (size_t)N * K; i++) W[i] = ((rand() / (float)RAND_MAX) - 0.5f) * (1 + (i % 613) / 200.0f);
+	for (size_t i = 0; i < (size_t)M * K; i++) X[i] = ((rand() / (float)RAND_MAX) - 0.5f) * ((i % 97) == 3 ? 20 : 1);
+	uint8_t *Q = malloc((size_t)N * K); uint16_t *sig = malloc(sizeof(uint16_t) * N * w.nblk);
+	for (int r = 0; r < N; r++) {
+		float sb[1024], S = 0;
+		for (uint32_t b = 0; b < w.nblk; b++) {
+			float a = 0; for (int i = 0; i < 64; i++) a = fmaxf(a, fabsf(W[(size_t)r * K + b * 64 + i]));
+			sb[b] = a / 7.5f; S = fmaxf(S, sb[b]);
+		}
+		w.rs[r] = S;
+		for (uint32_t b = 0; b < w.nblk; b++) {
+			sig[r * w.nblk + b] = S > 0 ? (uint16_t)lrintf(sb[b] / S * 65535) : 0;
+			float s = S * sig[r * w.nblk + b] / 65535;
+			for (int i = 0; i < 64; i++) {
+				int q = s > 0 ? (int)lrintf(W[(size_t)r * K + b * 64 + i] / s) : 0;
+				Q[(size_t)r * K + b * 64 + i] = (q < -8 ? -8 : q > 7 ? 7 : q) + 8;
+			}
+		}
+	}
+	uint8_t *p = buf;
+	for (uint32_t t = 0; t < w.ntiles; t++)
+		for (uint32_t bp = 0; bp < w.nblk / 2; bp++) {
+			for (int j = 0; j < 16; j++, p += 128)
+				for (int i = 0; i < 32; i++)
+					for (int k = 0; k < 4; k++) {
+						const uint8_t *q = Q + (size_t)(t * 32 + i) * K + bp * 128 + (j / 8) * 64 + 8 * (j % 8);
+						p[4 * i + k] = q[k] | q[4 + k] << 4;
+					}
+			for (int i = 0; i < 32; i++) {
+				uint32_t v = sig[(t * 32 + i) * w.nblk + 2 * bp] | (uint32_t)sig[(t * 32 + i) * w.nblk + 2 * bp + 1] << 16;
+				memcpy(p + 4 * i, &v, 4);
+			}
+			memset(p + 128, 0, 0);
+			p += 128;
+		}
+	w.cpu = buf;
+	uint64_t va = 0;
+	if (!use_cpu && remote_mmap64(rpcmem_to_fd(buf), 0, (uintptr_t)buf, sz, &va)) { fprintf(stderr, "mmap failed\n"); return 1; }
+	w.va = va;
+	static struct engine E;
+	if (M > MAX_M || engine_init(&E, K, (size_t)M * w.ntiles * 32, lanes, err, sizeof err)) { fprintf(stderr, "engine: %s\n", err); return 1; }
+	int r = qmat_mul(&E, &w, M, X, Y, N);
+	if (r) { fprintf(stderr, "matmul failed: 0x%x\n", r); return 1; }
+	/* exact check against the CPU integer path */
+	int32_t *yd = malloc((size_t)M * w.ntiles * 128); memcpy(yd, E.y, (size_t)M * w.ntiles * 128);
+	struct mm_args a = { 0, w.nblk, (uint32_t)M, 0, w.ntiles, {0} };
+	int32_t *yc = malloc((size_t)M * w.ntiles * 128);
+	cpu_matmul(&w, &a, E.xq, E.aux, yc);
+	long bad = 0; for (size_t i = 0; i < (size_t)M * w.ntiles * 32; i++) { if (yd[i] != yc[i] && bad < 6) printf("  idx %zu lane %zu: dsp %d cpu %d\n", i, i % 32, yd[i], yc[i]); bad += yd[i] != yc[i]; }
+	double e2 = 0, r2 = 0;
+	for (int m = 0; m < M; m++)
+		for (int n = 0; n < N; n++) {
+			double f = 0; for (int k = 0; k < K; k++) f += (double)W[(size_t)n * K + k] * X[(size_t)m * K + k];
+			e2 += (Y[(size_t)m * N + n] - f) * (Y[(size_t)m * N + n] - f); r2 += f * f;
+		}
+	memset(&E.st, 0, sizeof E.st);
+	double t0 = now();
+	(void)0;
+	for (int i = 0; i < reps; i++) qmat_mul(&E, &w, M, X, Y, N);
+	double dt = (now() - t0) / reps;
+	printf("%s N=%d K=%d M=%d lanes=%d: integer results %s (%ld differ), error vs float %.2f %%; "
+	       "%.3f ms per call (DSP busy %.3f ms) -> %.2f GB/s, %.1f GMAC/s\n",
+	       E.mode == MODE_CPU ? "CPU" : E.mode == MODE_RPC ? "DSP/rpc" : "DSP/poll", N, K, M, E.nl, bad ? "DIFFER" : "match", bad, 100 * sqrt(e2 / r2),
+	       dt * 1e3, E.st.dsp_busy / reps * 1e3, sz / dt / 1e9, (double)M * N * K / dt / 1e9);
+	const char *mode = E.mode == MODE_CPU ? "CPU" : E.mode == MODE_RPC ? "DSP/rpc" : "DSP/poll";
+	(void)mode;
+	engine_free(&E);
+	return bad != 0;
+}
+#endif

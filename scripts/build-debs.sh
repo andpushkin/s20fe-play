@@ -168,7 +168,7 @@ cdsp() {
   install -m644 "$P/cdsp/control" "$D/DEBIAN/control"
   install -m755 "$P/cdsp/postinst" "$P/cdsp/postrm" "$D/DEBIAN/"
   build_deb "$D" s20fe-cdsp \
-    "1.$(stamp scripts/cdsp-build.sh tools/cdsp packaging/cdsp scripts/build-debs.sh)" \
+    "1.$(stamp scripts/cdsp-build.sh tools/cdsp tools/cdsp-llm packaging/cdsp scripts/build-debs.sh)" \
     arm64 "FASTRPC=${FR:0:12}"
 }
 

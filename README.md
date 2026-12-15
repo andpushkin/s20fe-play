@@ -683,6 +683,72 @@ truncate -s %8192 libfoo_skel.so   # the DSP loader maps whole pages of the file
 - HVX: `qurt_hvx_lock(1)` (128-byte mode) before vector code, `qurt_hvx_unlock()` after.
 - Qualcomm's ready-made AI runtimes (QNN HTP, llama.cpp's Hexagon backend) need v68 or newer.
 
+### Qwen on the DSP: `cdsp-qwen`
+
+`cdsp-qwen` (in `s20fe-cdsp`) runs a standard Qwen chat model with **every matrix
+multiplication on the DSP**. The GPU stays free (for Frigate's YOLO, for example), and the
+CPU only does the light work: norms, RoPE and attention, on one or two of its big cores.
+
+```sh
+cdsp-qwen                          # download Qwen/Qwen3-1.7B from Hugging Face and convert it
+cdsp-qwen get Qwen/Qwen3-4B        # another one (--keep keeps the downloaded original)
+cdsp-qwen chat                     # chat (-m Qwen3-4B, -t think first, -g greedy, -n max tokens)
+cdsp-qwen chat 'Why is the sky blue?'
+cdsp-qwen list                     # converted models in ~/models/*-cdsp
+cdsp-qwen ppl -m Qwen3-1.7B        # perplexity over a short text: a quick correctness check
+```
+
+- **Models:** Qwen3 and Qwen2.5 dense models (`Qwen3ForCausalLM`, `Qwen2ForCausalLM`).
+  Qwen3.5 (linear attention) and MoE models are not supported.
+- **Docker:** the script builds the image `s20fe-cdsp-qwen` on first use. It has Python and
+  Hugging Face's `transformers`/`tokenizers` (no torch), so each model's own tokenizer and
+  chat template are used. The DSP library, the DSP devices and `~/models` come from the
+  host. Your user must be in the `docker` group.
+- **Converting:** the download goes to `~/models/.download` and is deleted after
+  converting. The weights become 4-bit (blocks of 64, a 16-bit scale per block, the best of
+  a few scales per block). Converting 1.7B takes about 3 minutes, 4B about 8.
+
+| Model | File | Generation | Prompt | Perplexity (`ppl`) |
+|---|---|---|---|---|
+| Qwen3-0.6B | 0.30 GB | 46 tok/s | about 130 tok/s | 8.5 |
+| Qwen3-1.7B | 0.85 GB | 19–20 tok/s | about 45 tok/s | 7.3 |
+| Qwen3-4B | 2.00 GB | 8.5 tok/s | about 13 tok/s | 5.8 |
+
+For comparison: Qwen3.5-2B on the GPU (MNN) generates 12 tok/s.
+
+**How it works** (`tools/cdsp-llm`):
+
+- The DSP is Hexagon v66, whose vector unit has **no floating point**. The kernel
+  (`cdsp_llm_skel.c`) works on 4-bit weights times 8-bit activations, entirely in integers.
+  The activations are quantized per block of 64 values with a 13-bit relative scale, and
+  the result is the same, bit for bit, as the C version of the same math
+  (`CDSP_LLM_CPU=1` runs that one; `cdsp-llm-selftest` compares them).
+- The weights are loaded once into memory that the CPU and the DSP share (`rpcmem`,
+  mapped with `remote_mmap64`). Generating a token reads every weight once: with
+  `l2fetch` prefetching, two DSP threads read about 20 GB/s.
+- A FastRPC call costs about 0.3 ms, and a 1.7B model needs over 100 products per token.
+  Instead, each DSP thread stays inside one long call and waits on a small mailbox in the
+  shared memory, so a product costs a few microseconds of overhead. The DSP's caches are
+  not coherent with the CPU's, so the kernel invalidates and flushes what it shares
+  (`qurt_mem_cache_clean`). After 200 ms without work, the DSP threads return.
+- The CPU waits by spinning on the mailbox: when it sleeps, the governor lowers that core's
+  clock and attention becomes four times slower. The container runs on the big cores
+  (`CDSP_QWEN_CPUS`, default `4-7`).
+- Four DSP threads read the prompt (compute-bound: about 110 GMAC/s); two generate
+  (bandwidth-bound).
+
+**Limits:**
+
+- The DSP is 32-bit, and the FastRPC address space holds about 3.5 GB, so 4B is the
+  largest Qwen that fits (8B does not).
+- A FastRPC program that is killed while a DSP call hangs leaves its mappings behind until
+  the DSP restarts. If a model that loaded before now fails with "cannot map ... into the
+  DSP", restart the DSP (no FastRPC program may be running):
+
+  ```sh
+  for r in /sys/class/remoteproc/*; do [ "$(cat $r/name)" = cdsp ] && echo stop | sudo tee $r/state && echo start | sudo tee $r/state; done
+  ```
+
 ## Home automation: Frigate with YOLO on the GPU
 
 [home-automation/frigate](home-automation/frigate/) runs the [Frigate](https://frigate.video)

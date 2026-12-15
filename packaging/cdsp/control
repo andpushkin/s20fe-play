@@ -4,6 +4,7 @@ Architecture: arm64
 Maintainer: s20fe-play <s20fe-play@users.noreply.github.com>
 Installed-Size: @SIZE@
 Depends: s20fe-addons, libc6, libyaml-0-2, libbsd0
+Recommends: python3, docker.io
 Section: misc
 Priority: optional
 Homepage: https://github.com/@REPO@
@@ -12,4 +13,7 @@ Description: FastRPC for the Galaxy S20 FE's compute DSP (Hexagon cDSP)
  and its headers, fastrpc-healthcheck), which lets programs offload code to the
  phone's Hexagon 698 compute DSP (v66 with HVX) through /dev/fastrpc-cdsp, and
  cdsp-hello, an example that runs a scalar and an HVX computation on the DSP.
+ Also cdsp-qwen: downloads a Qwen model (Qwen3, Qwen2.5) from Hugging Face,
+ converts it to 4-bit weights for the DSP and chats with it, every matrix
+ multiplication on the DSP (libcdsp_llm.so; runs in Docker for the tokenizer).
  The DSP itself is started by s20fe-cdsp.service (s20fe-addons).

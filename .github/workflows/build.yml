@@ -40,6 +40,7 @@ on:
       - scripts/llm-chat.sh
       - scripts/cdsp-build.sh
       - tools/cdsp/**
+      - tools/cdsp-llm/**
       - scripts/lib.sh
       - .github/workflows/build.yml
   workflow_dispatch:
@@ -146,7 +147,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: work/cdsp/phone.tar
-          key: cdsp-${{ hashFiles('scripts/cdsp-build.sh', 'tools/cdsp/**') }}
+          key: cdsp-${{ hashFiles('scripts/cdsp-build.sh', 'tools/cdsp/**', 'tools/cdsp-llm/**') }}
       - name: Build FastRPC and cdsp-hello
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
