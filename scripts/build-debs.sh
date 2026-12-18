@@ -17,7 +17,7 @@
 umask 022
 P=$SRC/packaging
 DEBS=$OUTD/debs
-REPO=${CLOUDUPDATE_REPO:-andrewpushkin/s20fe-play}
+REPO=${CLOUDUPDATE_REPO:-andpushkin/s20fe-play}
 mkdir -p "$DEBS"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 

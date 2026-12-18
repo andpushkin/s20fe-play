@@ -28,7 +28,7 @@ for a in "$@"; do
 done
 die() { echo "cloudupdate: $*" >&2; exit 1; }
 
-REPO=andrewpushkin/s20fe-play
+REPO=andpushkin/s20fe-play
 DTB_VARIANT=simpledrm
 SIGNERS=/etc/s20fe/release-signers
 [ -f /etc/s20fe/cloudupdate.conf ] && . /etc/s20fe/cloudupdate.conf
@@ -41,7 +41,7 @@ if [ "$(id -u)" != 0 ] && [ "$CHECK" = 0 ]; then exec sudo "$0" "$@"; fi
 get() { curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 "$@"; }
 
 # Resolve "latest" to a fixed tag first, so every file comes from the same release.
-loc=$(curl --proto '=https' --tlsv1.2 -fsSI "https://github.com/$REPO/releases/latest" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | tail -1)
+loc=$(curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSIL "https://github.com/$REPO/releases/latest" | tr -d '\r' | sed -n 's/^[Ll]ocation: //p' | tail -1)
 case "$loc" in */releases/tag/*) TAG=${loc##*/tag/} ;; *) die "no release found in github.com/$REPO (has the CI build run?)" ;; esac
 URL="https://github.com/$REPO/releases/download/$TAG"
 
