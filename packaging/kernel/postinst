@@ -25,11 +25,29 @@ if cmp -s "$K/Image" "$E/EFI/BOOT/BOOTAA64.EFI" && cmp -s "$DTB" "$E/r8q.dtb"; t
   echo "s20fe-kernel: kernel $KREL is already on the boot partition"
   exit 0
 fi
-cp "$E/EFI/BOOT/BOOTAA64.EFI" "$E/EFI/BOOT/BOOTAA64.EFI.bak"
-cp "$E/r8q.dtb" "$E/r8q.dtb.bak"
-cp "$K/Image" "$E/EFI/BOOT/BOOTAA64.EFI"
-cp "$DTB" "$E/r8q.dtb"
+# put SRC DST: copy, check, then rename, so a power cut cannot leave half a kernel
+put() {
+  cp "$1" "$2.new"; sync
+  cmp "$1" "$2.new" || { echo "s20fe-kernel: writing $2 failed; the boot kernel was not changed" >&2; exit 1; }
+}
+# the kernel to go back to: the one there now, unless that one is itself still on trial
+if [ ! -f "$E/s20fe-trial" ] || [ ! -s "$E/EFI/BOOT/BOOTAA64.EFI.bak" ] || [ ! -s "$E/r8q.dtb.bak" ]; then
+  put "$E/EFI/BOOT/BOOTAA64.EFI" "$E/EFI/BOOT/BOOTAA64.EFI.bak"
+  put "$E/r8q.dtb" "$E/r8q.dtb.bak"
+  mv -f "$E/EFI/BOOT/BOOTAA64.EFI.bak.new" "$E/EFI/BOOT/BOOTAA64.EFI.bak"
+  mv -f "$E/r8q.dtb.bak.new" "$E/r8q.dtb.bak"
+fi
+put "$K/Image" "$E/EFI/BOOT/BOOTAA64.EFI"
+put "$DTB" "$E/r8q.dtb"
+# on trial: two tries, and the network must come up as it is now (see kernel-check)
+mkdir -p /var/lib/s20fe-kernel
+{ ip -4 route show default 2>/dev/null || true; } |
+  awk '{ for (i = 1; i < NF; i++) if ($i == "dev") { print $(i + 1); exit } }' > /var/lib/s20fe-kernel/network
+echo 2 > "$E/s20fe-trial"
+mv -f "$E/EFI/BOOT/BOOTAA64.EFI.new" "$E/EFI/BOOT/BOOTAA64.EFI"
+mv -f "$E/r8q.dtb.new" "$E/r8q.dtb"
 sync
 echo "s20fe-kernel: kernel $KREL installed on the boot partition; it starts after a reboot"
-echo "s20fe-kernel: the previous kernel is kept as $E/EFI/BOOT/BOOTAA64.EFI.bak"
+echo "s20fe-kernel: it is on trial: after two starts that fail, or one without a network,"
+echo "s20fe-kernel: the previous kernel comes back (journalctl -u s20fe-kernel-check)"
 exit 0

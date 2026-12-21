@@ -19,6 +19,10 @@ sed -i 's/r8q ARCH switch_root/r8q Ubuntu switch_root/; s/ARCH BOOT FAILED/UBUNT
 install -m644 "$SRC/initramfs/s20fe-update.sh" "$WORK/initramfs/s20fe-update.sh"
 sed -i '/^if \[ -z "\$REASON" \] && \[ ! -x \/newroot\/usr\/lib\/systemd\/systemd \]/i [ -z "$REASON" ] \&\& . /s20fe-update.sh' "$WORK/initramfs/init"
 grep -q '^\[ -z "\$REASON" \] && \. /s20fe-update.sh' "$WORK/initramfs/init" || die "could not hook s20fe-update into the initramfs init"
+# s20fe: a new kernel starts on trial; after failed boots the previous one is put back
+install -m644 "$SRC/initramfs/s20fe-trial.sh" "$WORK/initramfs/s20fe-trial.sh"
+sed -i '0,/^REASON=""$/s//. \/s20fe-trial.sh\nREASON=""/; s/^setup_gadget$/&\n[ -z "$S20FE_TRIAL" ] || { sleep 120; s20fe_reboot; }/' "$WORK/initramfs/init"
+[ "$(grep -c -E '^\. /s20fe-trial.sh$|^\[ -z "\$S20FE_TRIAL" \]' "$WORK/initramfs/init")" = 2 ] || die "could not hook s20fe-trial into the initramfs init"
 cp "$R8Q/initramfs/irfs.devnodes" "$WORK/initramfs.devnodes"
 
 # fixed "built by" string: the build user often has no passwd entry in the container

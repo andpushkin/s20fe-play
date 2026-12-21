@@ -1,0 +1,6 @@
+[Unit]
+Description=Keep a newly installed kernel, or go back to the previous one
+After=systemd-networkd.service
+
+[Service]
+ExecStart=/usr/lib/s20fe-kernel/kernel-check

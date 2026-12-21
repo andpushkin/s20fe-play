@@ -133,6 +133,11 @@ kernel() {
   echo "$KREL" > "$D/usr/lib/s20fe-kernel/kernel.release"
   install -m644 "$P/kernel/control" "$D/DEBIAN/control"
   install -m755 "$P/kernel/preinst" "$P/kernel/postinst" "$P/kernel/postrm" "$D/DEBIAN/"
+  # keeps a new kernel once it works, or goes back to the previous one
+  install -m755 "$P/kernel/kernel-check" "$D/usr/lib/s20fe-kernel/"
+  install -Dm644 "$P/kernel/s20fe-kernel-check.service" "$D/usr/lib/systemd/system/s20fe-kernel-check.service"
+  mkdir -p "$D/usr/lib/systemd/system/multi-user.target.wants"
+  ln -s ../s20fe-kernel-check.service "$D/usr/lib/systemd/system/multi-user.target.wants/"
   # a kernel release like 7.4.0-rc1 sorts before 7.4.0 when written 7.4.0~rc1
   build_deb "$D" s20fe-kernel \
     "${KREL//-/\~}.s20fe$(stamp linux versions.env config/server.config initramfs scripts/build-kernel.sh scripts/lib.sh Dockerfile packaging/kernel scripts/build-debs.sh)" \

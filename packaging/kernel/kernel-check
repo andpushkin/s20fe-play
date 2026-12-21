@@ -1,0 +1,34 @@
+#!/bin/sh
+# Keep a newly installed kernel, or go back to the previous one (s20fe-kernel-check.service).
+# The package installs a kernel on trial (/boot/efi/s20fe-trial, see initramfs/s20fe-trial.sh).
+# Up for 10 minutes with a network: the kernel stays. No network after 15 minutes: nobody can
+# reach the phone, so the initramfs puts the previous kernel back on the next boot, now.
+T=/boot/efi/s20fe-trial
+ls /boot/efi/EFI >/dev/null 2>&1    # mounts the boot partition
+[ -f "$T" ] || exit 0
+
+# The router answers on the interface that had the network when the kernel was installed
+# (normally Wi-Fi: a USB cable to a PC does not count then).
+IF=$(cat /var/lib/s20fe-kernel/network 2>/dev/null || true)
+online() {
+  # shellcheck disable=SC2086
+  gw=$(ip -4 route show default ${IF:+dev $IF} | awk '{print $3; exit}')
+  [ -n "$gw" ] || return 1
+  # shellcheck disable=SC2086
+  ping -c1 -W3 ${IF:+-I $IF} "$gw" >/dev/null 2>&1 || ip neigh show "$gw" ${IF:+dev $IF} | grep -q REACHABLE
+}
+uptime_s() { cut -d. -f1 /proc/uptime; }
+
+echo "kernel $(uname -r) is on trial: it stays if the network works 10 minutes after the start"
+while [ "$(uptime_s)" -lt "${KEEP_AFTER:-600}" ]; do sleep 10; done
+while [ "$(uptime_s)" -lt "${GIVE_UP_AFTER:-900}" ]; do
+  if online; then
+    rm -f "$T"; sync
+    echo "kernel $(uname -r) works: it stays"
+    exit 0
+  fi
+  sleep 10
+done
+echo "no network with kernel $(uname -r): going back to the previous kernel" >&2
+echo 0 > "$T"; sync
+systemctl reboot

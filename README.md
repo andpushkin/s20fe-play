@@ -143,7 +143,7 @@ apt policy s20fe-kernel s20fe-addons s20fe-llm    # what is installed, what is a
 
 - **The kernel.** Installing `s20fe-kernel` puts the new kernel and device tree on the
   boot partition; the previous ones stay as `BOOTAA64.EFI.bak` and `r8q.dtb.bak`. The new
-  kernel starts after the next reboot.
+  kernel starts after the next reboot, on trial ([if it does not work](#if-a-new-kernel-does-not-work)).
 - **Only changed packages update.** A package's version comes from the last commit that
   changed it, so a push that only touches the scripts does not reinstall the kernel.
 - **Your settings stay.** Files this phone was built with (Wi-Fi, host name, swap size,
@@ -212,6 +212,9 @@ CI then builds the `s20fe-kernel` package, and the phone gets it with
 merge stops: fix the files in `linux/`, `git add` and `git commit` them there, and run
 `make kernel-update` again.
 
+Keep the package that works now in `work/rescue/` before you update (it is on the
+[releases page](https://github.com/andpushkin/s20fe-play/releases)): `make rescue-kernel` needs it.
+
 - **Clone and pull.** `make` fetches `linux/` when it is missing (about 300 MB, no
   history). After a `git pull` that changes the kernel, run `git submodule update`.
 - **Change a patch or add one.** Commit it in `linux/` on its branch (`cd linux && git switch
@@ -219,6 +222,19 @@ merge stops: fix the files in `linux/`, `git add` and `git commit` them there, a
 - **See the patches:** [everything the branch has on top of 7.3.x](https://github.com/gregkh/linux/compare/linux-7.3.y...andpushkin:linux:s20fe-7.3).
 - **The next series (7.4).** Make a branch `s20fe-7.4` from `v7.4` in the fork, cherry-pick
   the patches onto it, and point `branch` in `.gitmodules` at it.
+
+### If a new kernel does not work
+
+A new kernel is on trial until the phone has been up for 10 minutes with the network it had
+before (`journalctl -u s20fe-kernel-check`, `logs/kernel-trial.txt` on the boot partition).
+
+| What happens | What to do |
+|---|---|
+| It crashes while starting, or cannot mount Ubuntu | nothing: after two such starts the previous kernel comes back by itself |
+| It hangs while starting | hold **Volume Down + Side** until the phone restarts; after the second time the previous kernel comes back |
+| It starts without a network | nothing: after 15 minutes it restarts with the previous kernel |
+| It runs, but something is broken | `echo 0 \| sudo tee /boot/efi/s20fe-trial && sudo reboot` puts the previous kernel back |
+| It dies so early that nothing of the above helps | `make usb`, `make rescue-kernel`: writes a kernel package from `work/rescue/` to the boot partition in download mode; Ubuntu and your files stay |
 
 ### From GitHub CI: `cloudupdate`
 
@@ -902,6 +918,7 @@ make wifi-ip        save the phone's Wi-Fi IP for make ssh
 make update         replace the running system with the new build
 make deploy-kernel  push only a new kernel
 make kernel-update  merge the newest 7.3.x release into linux/ (ARGS=--check only looks)
+make rescue-kernel  put a working kernel back on a phone that does not start (download mode)
 make debs           build the phone's packages (s20fe-addons, s20fe-kernel, s20fe-llm)
 make install-debs   install them on the running phone over ssh
 make mnn            build the GPU LLM engine (MNN) and the converter, install s20fe-llm
