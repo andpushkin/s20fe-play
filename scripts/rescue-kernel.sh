@@ -11,7 +11,7 @@
 [ "$(id -u)" = 0 ] || die "run as root in the container"
 FLASH=1; [ "${1:-}" != --build ] || { FLASH=; shift; }
 R=$WORK/rescue; mkdir -p "$R"
-DEB=${1:-$(find "$R" -name 's20fe-kernel_*.deb' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-)}
+DEB=${1:-$(find "$R" -maxdepth 1 -name 's20fe-kernel_*.deb' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2-)}
 [ -s "$DEB" ] || die "no kernel package: put an s20fe-kernel_*.deb that worked into work/rescue/"
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 dpkg-deb -x "$DEB" "$T"
