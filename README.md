@@ -18,7 +18,7 @@ besides Docker. Flashing works from Linux, or from Windows through WSL2.
 | | |
 |---|---|
 | OS | Ubuntu 26.04 LTS (arm64), minimal server install |
-| Kernel | Linux 7.3.5 mainline + [r8q-arch](https://github.com/sitsirK/r8q-arch) patches |
+| Kernel | Linux 7.3.x stable + the phone's patches: [andpushkin/linux](https://github.com/andpushkin/linux), branch `s20fe-7.3` (the `linux/` submodule); most come from [r8q-arch](https://github.com/sitsirK/r8q-arch) |
 | Storage | the whole `userdata` partition as `/` (about 106 GB on a 128 GB phone), grown on first boot |
 | Memory | the phone's RAM (6 or 8 GB by model), with swap in compressed RAM (zram, half the RAM, `ZRAM_SIZE`); no swap on the disk by default (`SWAP_SIZE`, [why](#crashes-when-memory-runs-out)) |
 | Network | Wi-Fi (QCA6390, joins your network at boot), USB Ethernet gadget (`172.16.42.1`) |
@@ -194,6 +194,32 @@ make update                 # over Wi-Fi or USB; the phone reboots by itself
 
 To push a new kernel without changing the rootfs, use `make deploy-kernel`.
 
+### A new kernel release
+
+The kernel source is the `linux/` submodule: [andpushkin/linux](https://github.com/andpushkin/linux), a fork of the
+stable kernel. Its branch `s20fe-7.3` is Linux 7.3.x with the phone's patches on top, one
+commit each. When kernel.org publishes a new 7.3.x:
+
+```sh
+make kernel-update ARGS=--check     # is there a newer 7.3.x?
+make kernel-update                  # merge it into linux/ and commit the new version here
+make debs install-debs              # optional: build it here and try it on the phone (reboot it)
+git -C linux push && git push       # publish: the kernel first, then this repository
+```
+
+CI then builds the `s20fe-kernel` package, and the phone gets it with
+`sudo apt update && sudo apt upgrade`. If a patch conflicts with the new release, the
+merge stops: fix the files in `linux/`, `git add` and `git commit` them there, and run
+`make kernel-update` again.
+
+- **Clone and pull.** `make` fetches `linux/` when it is missing (about 300 MB, no
+  history). After a `git pull` that changes the kernel, run `git submodule update`.
+- **Change a patch or add one.** Commit it in `linux/` on its branch (`cd linux && git switch
+  s20fe-7.3 && git pull` first), then `git commit linux` here and push as above.
+- **See the patches:** [everything the branch has on top of 7.3.x](https://github.com/gregkh/linux/compare/linux-7.3.y...andpushkin:linux:s20fe-7.3).
+- **The next series (7.4).** Make a branch `s20fe-7.4` from `v7.4` in the fork, cherry-pick
+  the patches onto it, and point `branch` in `.gitmodules` at it.
+
 ### From GitHub CI: `cloudupdate`
 
 Every push to this repository that changes the system is built by GitHub Actions
@@ -252,7 +278,7 @@ build carries. Install a build with a new key through `make update` once, and
 ## Battery charge limit
 
 A phone that is plugged in 24/7 lasts longer when its battery is not kept at 100 %.
-The kernel's charger driver (patched in `patches/`) has the standard Linux
+The kernel's charger driver (patched in [the kernel fork](https://github.com/andpushkin/linux/commit/70e0909f5092163e98f872cf0d1aba6dd5c87eb2)) has the standard Linux
 charge-threshold controls:
 
 ```sh
@@ -577,7 +603,7 @@ hardware page-table flag updates, no LSE atomics, and a UFS doorbell write that 
 for completion all still crash.
 
 An NMI sampler (`tools/wedge/wedgesamp.ko`) caught the last moments of five frozen
-cores; the crash record (ECC-protected, see `patches/0004-ramoops-ecc.patch`) now keeps
+cores; the crash record (ECC-protected, see [the patch](https://github.com/andpushkin/linux/commit/ca5e3e8427f1bfaacc47f2efc7bc15e854a602ce)) now keeps
 the whole trail. The core stops between two ordinary instructions, in kernel
 memory-management code or in a user program, within a millisecond of its last sample,
 and never answers an NMI again. Linux runs at EL1 under Qualcomm's hypervisor, and the
@@ -601,7 +627,7 @@ that RAM stops a core is still unknown.
 
 **What the build does about it:**
 
-- The device tree reserves that RAM (`patches/0005-reserve-uefi-ram.patch`), so Linux
+- The device tree reserves that RAM ([patch](https://github.com/andpushkin/linux/commit/33b749d10286c8c89538ee4c5edd236bd25be386)), so Linux
   never hands it out: about 430 MB less usable memory (`MemTotal` 7.19 GB instead of
   7.63 GB on the 8 GB phone).
 - `/etc/sysctl.d/60-r8q-server.conf` keeps a 256 MB reserve of free memory and wakes the
@@ -651,7 +677,7 @@ NPU block (NPU230) is a separate unit that mainline Linux has no driver for.
 - To turn it off: `CDSP=no` in `/etc/s20fe/device.conf`. If a start of the DSP ever takes the
   phone down, the next boot skips it until `/var/lib/s20fe/cdsp-starting` is removed.
 
-**Why it needed changes** (`patches/0006`, `patches/0007`):
+**Why it needed changes** ([device tree](https://github.com/andpushkin/linux/commit/618277212ef8f73aa5713e919695df7aa691da18), [`fastrpc`](https://github.com/andpushkin/linux/commit/974800e09e2e8dd71d381aa13182c7393d5f94c5)):
 
 | Problem | Fix |
 |---|---|
@@ -856,8 +882,8 @@ Frigate; Ornith-9B does not.
 | `DTB_VARIANT` | `simpledrm` (text console, recommended) or `msm` |
 | `GPU` | `yes` (default): load the GPU driver at boot for OpenCL/Vulkan compute; `no`: GPU off |
 
-`config.env` holds secrets and is git-ignored. Versions of the kernel, upstream projects
-and Ubuntu are pinned in `versions.env`.
+`config.env` holds secrets and is git-ignored. The kernel version is that of the
+`linux/` submodule; upstream projects and Ubuntu are pinned in `versions.env`.
 
 ## All make targets
 
@@ -875,6 +901,7 @@ make ssh            log in (CMD='...' runs one command)
 make wifi-ip        save the phone's Wi-Fi IP for make ssh
 make update         replace the running system with the new build
 make deploy-kernel  push only a new kernel
+make kernel-update  merge the newest 7.3.x release into linux/ (ARGS=--check only looks)
 make debs           build the phone's packages (s20fe-addons, s20fe-kernel, s20fe-llm)
 make install-debs   install them on the running phone over ssh
 make mnn            build the GPU LLM engine (MNN) and the converter, install s20fe-llm
@@ -900,9 +927,9 @@ make clean          remove build outputs
 Dockerfile            build environment (cross compilers, heimdall, mmdebstrap, edk2 tools, ...)
 Makefile              entry point
 versions.env          pinned upstream versions
+linux/                the kernel source, a submodule: Linux 7.3.x with the phone's patches
 config/server.config  kernel config additions for a server (containers, netfilter, wireguard)
 initramfs/            update hook added to the r8q-arch initramfs
-patches/              kernel patches (MAX77705 charge limit, GPU zap shader region)
 overlay/              files the s20fe-addons package installs on the phone
 packaging/            package metadata and install scripts (s20fe-addons, s20fe-kernel, s20fe-llm)
 keys/                 public keys phones trust: releases (cloudupdate) and the apt repository
@@ -927,5 +954,5 @@ windows/              USB bridge helper for WSL
 ## License
 
 [MIT](LICENSE), except `overlay/etc/systemd/system/r8q-battery.service`, which is adapted
-from r8q-arch and stays GPL-3.0, and the kernel patches in `patches/`, which are GPL-2.0
-like the kernel. Downloaded components keep their own licenses.
+from r8q-arch and stays GPL-3.0, and the kernel in `linux/`, which is GPL-2.0. Downloaded
+components keep their own licenses.

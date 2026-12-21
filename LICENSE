@@ -24,8 +24,8 @@ SOFTWARE.
 
 Exception: overlay/etc/systemd/system/r8q-battery.service is adapted from
 r8q-arch (https://github.com/sitsirK/r8q-arch) and is licensed under the
-GNU General Public License v3.0, like its source. The kernel patches in patches/
-modify the Linux kernel and are licensed under GPL-2.0, like the kernel.
+GNU General Public License v3.0, like its source. The kernel source in the
+linux/ submodule, with its patches, is licensed under GPL-2.0.
 
 The build downloads third-party code (the Linux kernel, r8q-arch, Mu-Silicium,
 Ubuntu packages, linux-firmware). It is not part of this repository and keeps

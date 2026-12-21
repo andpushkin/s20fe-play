@@ -14,6 +14,8 @@
 #   make deploy-kernel  push a rebuilt kernel to the running phone
 #   make update       replace the running phone's Ubuntu with the new build over
 #                     ssh (rootfs + kernel; keeps /home, host keys, passwords)
+#   make kernel-update  merge the newest 7.3.x release into linux/ (the kernel fork);
+#                     ARGS=--check only says what is available
 #   make mnn          build the GPU LLM engine (MNN) and the model converter, install
 #                     s20fe-llm on the phone
 #   make llm-convert MODEL=ornith-ai/Ornith-1.5-9B
@@ -47,13 +49,13 @@ OUT := work/out
 MNN_RT := work/mnn/phone/llm_demo
 CDSP_RT := work/cdsp/phone/usr/bin/cdsp-hello
 
-.PHONY: help all build image config usb usb-status info download flash flash-os images install net tether mnn llm-convert chat serve \
+.PHONY: help all build kernel-update image config usb usb-status info download flash flash-os images install net tether mnn llm-convert chat serve \
         debs addons-deb kernel-deb llm-deb cdsp-deb cdsp install-debs \
         ssh wifi-ip deploy-kernel update kernel uefi vbmeta rootfs rootfs-base shell clean distclean
 .DEFAULT_GOAL := help
 
 help:
-	@sed -n '2,23p' Makefile | sed 's/^# \{0,1\}//'
+	@sed -n '2,/^$$/p' Makefile | sed 's/^# \{0,1\}//'
 
 all: build
 
@@ -76,9 +78,22 @@ usb-status:
 
 # ---------- build (no phone needed) ----------
 kernel: $(OUT)/Image
-$(OUT)/Image: config/server.config versions.env scripts/build-kernel.sh initramfs/s20fe-update.sh $(wildcard patches/*.patch)
+$(OUT)/Image: work/linux.rev config/server.config versions.env scripts/build-kernel.sh initramfs/s20fe-update.sh
 	@$(WORKDIRS)
 	$(RUN_USER) ./scripts/build-kernel.sh
+
+# the kernel source, a submodule
+linux/Makefile:
+	git submodule update --init linux
+# changes with the commit of linux/ and with uncommitted edits in it, and only then
+work/linux.rev: linux/Makefile FORCE
+	@mkdir -p work
+	@{ git -C linux rev-parse HEAD; git -C linux diff HEAD | sha1sum; } > $@.new
+	@if cmp -s $@.new $@; then rm $@.new; else mv $@.new $@; fi
+FORCE:
+
+kernel-update:
+	./scripts/update-kernel.sh $(ARGS)
 
 uefi: $(OUT)/Mu-r8q.img
 $(OUT)/Mu-r8q.img: versions.env scripts/build-uefi.sh

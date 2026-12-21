@@ -135,7 +135,7 @@ kernel() {
   install -m755 "$P/kernel/preinst" "$P/kernel/postinst" "$P/kernel/postrm" "$D/DEBIAN/"
   # a kernel release like 7.4.0-rc1 sorts before 7.4.0 when written 7.4.0~rc1
   build_deb "$D" s20fe-kernel \
-    "${KREL//-/\~}.s20fe$(stamp versions.env config/server.config patches initramfs scripts/build-kernel.sh scripts/lib.sh Dockerfile packaging/kernel scripts/build-debs.sh)" \
+    "${KREL//-/\~}.s20fe$(stamp linux versions.env config/server.config initramfs scripts/build-kernel.sh scripts/lib.sh Dockerfile packaging/kernel scripts/build-debs.sh)" \
     arm64 "KREL=$KREL"
 }
 

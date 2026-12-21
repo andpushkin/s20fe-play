@@ -6,30 +6,8 @@ export ARCH=arm64 LLVM=1
 
 fetch_r8q_arch
 
-if [ ! -f "$KSRC/Makefile" ]; then
-  log "downloading linux-$KERNEL_VERSION"
-  major="${KERNEL_VERSION%%.*}"
-  curl -fL "https://cdn.kernel.org/pub/linux/kernel/v${major}.x/linux-$KERNEL_VERSION.tar.xz" | tar -xJ -C "$WORK"
-fi
-
-if [ ! -f "$KSRC/.r8q-patched" ]; then
-  log "applying r8q patches + device tree"
-  cp "$R8Q/patches/fts5cu56a.c" "$KSRC/drivers/input/touchscreen/"
-  cp "$R8Q"/dts/*.dts "$R8Q"/dts/*.dtsi "$KSRC/arch/arm64/boot/dts/qcom/"
-  for p in "$R8Q"/patches/*.patch; do
-    echo "    $(basename "$p")"
-    patch -s -p1 -N -d "$KSRC" < "$p"
-  done
-  echo "$R8Q_ARCH_COMMIT" > "$KSRC/.r8q-patched"
-fi
-
-# This project's own kernel patches (patches/*.patch), each applied once.
-for p in "$SRC"/patches/*.patch; do
-  [ -e "$p" ] || continue
-  if patch -s -p1 -R -f --dry-run -d "$KSRC" < "$p" >/dev/null 2>&1; then continue; fi
-  log "applying $(basename "$p")"
-  patch -s -p1 -N -d "$KSRC" < "$p" || die "$(basename "$p") does not apply"
-done
+# linux/ is a submodule: Linux 7.3.x with the phone's patches (scripts/update-kernel.sh)
+[ -f "$KSRC/Makefile" ] || die "no kernel source in linux/ (git submodule update --init linux)"
 
 log "staging initramfs (r8q-arch init + static arm64 busybox)"
 rm -rf "$WORK/initramfs"
@@ -45,6 +23,8 @@ cp "$R8Q/initramfs/irfs.devnodes" "$WORK/initramfs.devnodes"
 
 # fixed "built by" string: the build user often has no passwd entry in the container
 export KBUILD_BUILD_USER=s20fe KBUILD_BUILD_HOST=s20fe-builder
+# plain 7.3.N as the kernel release: no "+" for a git tree that is not at a release tag
+export LOCALVERSION=
 
 log "configuring (arm64 defconfig + r8q_bringup.config + server.config)"
 mkdir -p "$KOUT"
