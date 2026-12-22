@@ -1,6 +1,6 @@
 # Sourced by /init once userdata is mounted read-write on /newroot, before systemd.
 # Installs a rootfs that `make update` staged in /.s20fe-update/root on the running
-# system. Every step is a rename inside one ext4 filesystem, so it takes seconds,
+# system. Every step is a rename inside one filesystem, so it takes seconds,
 # and marker files make it resume after a power cut instead of leaving half a root.
 #   /.s20fe-update/READY   staging finished, install on this boot
 #   /.s20fe-old            the replaced system (removed by the next `make update`)

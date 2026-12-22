@@ -19,7 +19,7 @@ besides Docker. Flashing works from Linux, or from Windows through WSL2.
 |---|---|
 | OS | Ubuntu 26.04 LTS (arm64), minimal server install |
 | Kernel | Linux 7.3.x stable + the phone's patches: [andpushkin/linux-s20fe5g](https://github.com/andpushkin/linux-s20fe5g), branch `s20fe-7.3` (the `linux-s20fe5g/` submodule); most come from [r8q-arch](https://github.com/sitsirK/r8q-arch) |
-| Storage | the whole `userdata` partition as `/` (about 106 GB on a 128 GB phone), grown on first boot |
+| Storage | the whole `userdata` partition as `/` (about 106 GB on a 128 GB phone), grown on first boot; ext4, or btrfs with zstd compression ([`ROOT_FS`](#compressed-root-filesystem-btrfs)) |
 | Memory | the phone's RAM (6 or 8 GB by model), with swap in compressed RAM (zram, half the RAM, `ZRAM_SIZE`); no swap on the disk by default (`SWAP_SIZE`, [why](#crashes-when-memory-runs-out)) |
 | Network | Wi-Fi (QCA6390, joins your network at boot), USB Ethernet gadget (`172.16.42.1`) |
 | Power | battery held at 75–80 % while plugged in (adjustable), charge current capped at 1 A, suspend disabled |
@@ -37,7 +37,7 @@ output (the screen is a text console). This is a headless server.
 ```
 Samsung bootloader ─► BOOT: Mu-Silicium UEFI ─► ESP (cache partition, FAT32):
     EFI/BOOT/BOOTAA64.EFI = Linux kernel with a small built-in initramfs, r8q.dtb
-        └─► userdata partition (ext4) = Ubuntu root filesystem ─► systemd
+        └─► userdata partition (ext4 or btrfs) = Ubuntu root filesystem ─► systemd
 ```
 
 `vbmeta` is replaced by an image that turns off verification, so the bootloader runs the UEFI.
@@ -292,6 +292,38 @@ python3 scripts/ssh-to-openpgp.py --public < work/signing/release-signing > keys
 Keep a backup of the private key. Phones trust the public keys that their installed
 build carries. Install a build with a new key through `make update` once, and
 `cloudupdate` and `apt` accept releases signed with them from then on.
+
+## Compressed root filesystem (btrfs)
+
+`ROOT_FS=btrfs` in `config.env` makes `make flash-os` and `make install` format `userdata`
+as btrfs with `compress=zstd:3`. The kernel stays on its own partition (the ESP), so
+no separate `/boot` is needed. Programs and source code shrink to about 40-50 %. LLM weights
+hardly shrink (about 90 %), and btrfs mostly stores such files uncompressed.
+
+One build runs on both filesystems: the initramfs mounts what it finds and makes the line for
+`/` in `/etc/fstab` match, so updates work the same way. To set other options, edit that line;
+it is kept until the next `make update` or `cloudupdate`.
+
+**Changing a phone from ext4 to btrfs erases it**, so back up first. From the PC:
+
+```sh
+# 1. back up; stop programs that write to these folders first (docker, tailscaled, ...)
+ssh -t ubuntu@s20fe.local 'sudo tar -C / -czf /home/ubuntu/system.tgz etc root srv var/lib/tailscale && sudo chown ubuntu: /home/ubuntu/system.tgz'
+ssh ubuntu@s20fe.local 'tar -C /home/ubuntu -cf - .' > home.tar
+tar -tf home.tar > /dev/null && echo "backup is readable"
+# 2. set ROOT_FS=btrfs in config.env, then build and flash (ERASES the phone)
+make build
+make flash-os
+# 3. restore; take what you need from ~/system.tgz by hand
+ssh ubuntu@s20fe.local 'tar -C /home/ubuntu -xpf -' < home.tar
+findmnt -no FSTYPE,OPTIONS /            # on the phone: btrfs, compress=zstd:3
+```
+
+Docker images and volumes (`/var/lib/docker`, `/var/lib/containerd`) are not in this backup.
+
+**Older kernels cannot start a btrfs phone.** Builds from before `ROOT_FS` mount only ext4.
+`cloudupdate --allow-downgrade` refuses them, but `apt` and `make rescue-kernel` do not check:
+keep a newer `s20fe-kernel` package in `work/rescue/`.
 
 ## Battery charge limit
 
@@ -890,6 +922,7 @@ Frigate; Ornith-9B does not.
 | `TIMEZONE`, `LOCALE` | system time zone and locale |
 | `ZRAM_SIZE` | swap in compressed RAM (zram): a share of RAM or a size, default `50%`; `0` = none |
 | `SWAP_SIZE` | swap file `/swapfile` on the disk, e.g. `2G`; default `0` = none (it makes the [memory crash](#crashes-when-memory-runs-out) more likely) |
+| `ROOT_FS` | filesystem of a new installation: `ext4` (default) or [`btrfs`](#compressed-root-filesystem-btrfs) with compression; updates keep what the phone has |
 | `CHARGE_LIMIT`, `CHARGE_RESUME` | battery charge limit, default 80 % / 75 %; `100` = no limit |
 | `WIFI_SSID`, `WIFI_PASSWORD`, `WIFI_COUNTRY` | network the server joins |
 | `WIFI_MAC` | fixed Wi-Fi MAC (generated), so the DHCP address stays the same |
@@ -948,7 +981,7 @@ Makefile              entry point
 versions.env          pinned upstream versions
 linux-s20fe5g/        the kernel source, a submodule: Linux 7.3.x with the phone's patches
 config/server.config  kernel config additions for a server (containers, netfilter, wireguard)
-initramfs/            update hook added to the r8q-arch initramfs
+initramfs/            hooks added to the r8q-arch initramfs: root on ext4 or btrfs, updates, kernel trial
 overlay/              files the s20fe-addons package installs on the phone
 packaging/            package metadata and install scripts (s20fe-addons, s20fe-kernel, s20fe-llm)
 keys/                 public keys phones trust: releases (cloudupdate) and the apt repository

@@ -15,7 +15,7 @@ PKGS=(
   ubuntu-keyring apt-utils locales tzdata sudo ca-certificates
   openssh-server netplan.io wpasupplicant iw wireless-regdb rfkill
   iproute2 iputils-ping netbase curl wget avahi-daemon libnss-mdns
-  i2c-tools pciutils usbutils dosfstools e2fsprogs zstd lm-sensors
+  i2c-tools pciutils usbutils dosfstools e2fsprogs btrfs-progs zstd lm-sensors
   kbd console-setup-linux
   nano vim-tiny less htop tmux bash-completion unattended-upgrades
   mesa-opencl-icd mesa-vulkan-drivers ocl-icd-libopencl1 clinfo vulkan-tools
@@ -55,6 +55,7 @@ cat > "$R/etc/hosts" <<HOSTS
 127.0.1.1 $PHONE_HOSTNAME
 ::1 localhost ip6-localhost ip6-loopback
 HOSTS
+# / as ext4; on a btrfs phone the initramfs changes that line (initramfs/s20fe-root.sh)
 cat > "$R/etc/fstab" <<FSTAB
 # <fs>            <mount>    <type> <options>                                  <dump> <pass>
 PARTLABEL=userdata /          ext4  defaults,noatime,errors=remount-ro,x-systemd.growfs 0 1

@@ -25,6 +25,13 @@ echo "[stage] unpacking the new rootfs"
 zstd -dc "$D/rootfs.tar.zst" | tar -C /.s20fe-update/root --numeric-owner --xattrs --xattrs-include='*' --acls -xpf -
 [ -x /.s20fe-update/root/usr/lib/systemd/systemd ] || { rm -rf /.s20fe-update; echo "the new rootfs has no systemd" >&2; exit 1; }
 
+# an older build's kernel cannot mount a btrfs root: the phone would not start
+if [ "$(stat -f -c %T /)" = btrfs ] && ! grep -q '/btrfs\.ko$' /.s20fe-update/root/usr/lib/modules/*/modules.builtin; then
+  rm -rf /.s20fe-update
+  echo "this phone's root is btrfs and the new kernel has no built-in btrfs: not installing it" >&2
+  exit 1
+fi
+
 if [ "$KEEP_CONFIG" = 1 ]; then
   cat > /.s20fe-update/preserve-extra <<'EOF'
 etc/hostname

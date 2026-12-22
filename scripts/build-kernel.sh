@@ -15,9 +15,14 @@ mkdir -p "$WORK/initramfs"/{bin,dev,proc,sys,mnt/esp,newroot}
 install -m755 /opt/arm64/busybox "$WORK/initramfs/bin/busybox"
 install -m755 "$R8Q/initramfs/init" "$WORK/initramfs/init"
 sed -i 's/r8q ARCH switch_root/r8q Ubuntu switch_root/; s/ARCH BOOT FAILED/UBUNTU BOOT FAILED/' "$WORK/initramfs/init"
+# s20fe: root is ext4 or btrfs
+install -m644 "$SRC/initramfs/s20fe-root.sh" "$WORK/initramfs/s20fe-root.sh"
+sed -i 's|^\( *\)MOUT=\$(mount -t ext4 "\$ROOT" /newroot 2>&1).*|\1. /s20fe-root.sh\n\1MOUT=$(s20fe_mount_root) \|\| REASON="cannot mount $ROOT: $MOUT"|' "$WORK/initramfs/init"
+sed -i '/^if \[ -z "\$REASON" \] && \[ ! -x \/newroot\/usr\/lib\/systemd\/systemd \]/i [ -z "$REASON" ] \&\& s20fe_fix_fstab' "$WORK/initramfs/init"
+[ "$(grep -c -E '^ *\. /s20fe-root.sh$|^ *MOUT=\$\(s20fe_mount_root\)|^\[ -z "\$REASON" \] && s20fe_fix_fstab$' "$WORK/initramfs/init")" = 3 ] || die "could not hook s20fe-root into the initramfs init"
 # s20fe: install a rootfs staged by `make update` right after userdata is mounted
 install -m644 "$SRC/initramfs/s20fe-update.sh" "$WORK/initramfs/s20fe-update.sh"
-sed -i '/^if \[ -z "\$REASON" \] && \[ ! -x \/newroot\/usr\/lib\/systemd\/systemd \]/i [ -z "$REASON" ] \&\& . /s20fe-update.sh' "$WORK/initramfs/init"
+sed -i '/^\[ -z "\$REASON" \] && s20fe_fix_fstab$/i [ -z "$REASON" ] \&\& . /s20fe-update.sh' "$WORK/initramfs/init"
 grep -q '^\[ -z "\$REASON" \] && \. /s20fe-update.sh' "$WORK/initramfs/init" || die "could not hook s20fe-update into the initramfs init"
 # s20fe: a new kernel starts on trial; after failed boots the previous one is put back
 install -m644 "$SRC/initramfs/s20fe-trial.sh" "$WORK/initramfs/s20fe-trial.sh"

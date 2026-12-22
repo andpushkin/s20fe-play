@@ -40,6 +40,14 @@ phone_disks() {
   done
 }
 
+# root filesystem for a new installation (config.env)
+root_fs() {
+  case "${ROOT_FS:-ext4}" in
+    ext4|btrfs) echo "${ROOT_FS:-ext4}" ;;
+    *) die "ROOT_FS=$ROOT_FS: use ext4 or btrfs" ;;
+  esac
+}
+
 # find_part NAME -> /dev/sdXN of the phone's GPT partition called NAME
 find_part() {
   local d p

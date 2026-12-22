@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # With the phone in Mu-Silicium MASS-STORAGE mode: format `cache` as the ESP and put the
-# kernel + DTB on it, format `userdata` as ext4 and unpack Ubuntu onto it.
+# kernel + DTB on it, format `userdata` (ROOT_FS: ext4 or btrfs) and unpack Ubuntu onto it.
 # DESTROYS everything on userdata. Runs in the builder container as root.
 . "$(dirname "$0")/lib.sh"
 [ "$(id -u)" = 0 ] || die "run as root in the container"
 for f in Image r8q-simpledrm.dtb r8q-msm.dtb rootfs.tar.zst; do
   [ -f "$OUTD/$f" ] || die "missing work/out/$f (make build)"
 done
+FS=$(root_fs)
 modprobe usb-storage 2>/dev/null || true; modprobe uas 2>/dev/null || true
 
 log "waiting for the phone's UFS over USB mass storage"
@@ -38,9 +39,14 @@ cp "$OUTD/r8q-simpledrm.dtb" "$OUTD/r8q-msm.dtb" $MNT/
 cp $MNT/r8q.dtb $MNT/r8q.dtb.bak
 sync; umount $MNT
 
-log "formatting userdata (ext4) and unpacking Ubuntu"
-mkfs.ext4 -q -F -L ubuntu -b 4096 "$ROOT"
-mount "$ROOT" $MNT
+log "formatting userdata ($FS) and unpacking Ubuntu"
+if [ "$FS" = btrfs ]; then
+  mkfs.btrfs -q -f -L ubuntu "$ROOT"
+  mount -t btrfs -o noatime,compress=zstd:3 "$ROOT" $MNT
+else
+  mkfs.ext4 -q -F -L ubuntu -b 4096 "$ROOT"
+  mount "$ROOT" $MNT
+fi
 zstd -dc "$OUTD/rootfs.tar.zst" | tar -C $MNT --numeric-owner --xattrs --xattrs-include='*' --acls -xpf -
 sync; umount $MNT
 log "installed. Leave mass-storage mode / reboot the phone: it boots Ubuntu."

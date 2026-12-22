@@ -18,6 +18,10 @@ if [ -f "$F" ] && [ "$(stat -c %s "$F")" = "$want" ] && [ "$(stat -c %a "$F")" =
 fi
 swapoff "$F" 2>/dev/null || true
 rm -f "$F"
+if [ "$(stat -f -c %T /)" = btrfs ]; then     # a swap file there must not be copy-on-write
+  : > "$F"
+  chattr +C "$F"
+fi
 fallocate -l "$want" "$F"
 chmod 600 "$F"
 mkswap -q "$F"

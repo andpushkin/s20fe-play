@@ -27,7 +27,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       adb fastboot usbutils libusb-1.0-0 \
       # rootfs + install
       mmdebstrap qemu-user arch-test ubuntu-keyring \
-      dosfstools e2fsprogs mtools util-linux fdisk gdisk parted \
+      dosfstools e2fsprogs btrfs-progs mtools util-linux fdisk gdisk parted \
       # networking to the phone over USB
       iproute2 iptables iputils-ping openssh-client sshpass \
  && apt-get install -y --no-install-recommends busybox-static:arm64 \
