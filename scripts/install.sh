@@ -42,7 +42,7 @@ sync; umount $MNT
 log "formatting userdata ($FS) and unpacking Ubuntu"
 if [ "$FS" = btrfs ]; then
   mkfs.btrfs -q -f -L ubuntu "$ROOT"
-  mount -t btrfs -o noatime,compress=zstd:3 "$ROOT" $MNT
+  mount -t btrfs -o noatime,compress=zstd:1 "$ROOT" $MNT
 else
   mkfs.ext4 -q -F -L ubuntu -b 4096 "$ROOT"
   mount "$ROOT" $MNT

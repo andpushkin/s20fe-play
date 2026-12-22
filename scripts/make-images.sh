@@ -35,7 +35,7 @@ grep -q x-systemd.growfs "$R/etc/fstab" || die "fstab: growfs option missing"
 rm -f /tmp/userdata.img
 if [ "$FS" = btrfs ]; then
   truncate -s "$ROOT_SIZE" /tmp/userdata.img
-  mkfs.btrfs -q -f -L ubuntu --rootdir "$R" --compress zstd:3 /tmp/userdata.img
+  mkfs.btrfs -q -f -L ubuntu --rootdir "$R" --compress zstd:1 /tmp/userdata.img
 else
   mkfs.ext4 -q -F -L ubuntu -b 4096 -d "$R" /tmp/userdata.img "$ROOT_SIZE"
 fi

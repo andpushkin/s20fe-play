@@ -296,9 +296,11 @@ build carries. Install a build with a new key through `make update` once, and
 ## Compressed root filesystem (btrfs)
 
 `ROOT_FS=btrfs` in `config.env` makes `make flash-os` and `make install` format `userdata`
-as btrfs with `compress=zstd:3`. The kernel stays on its own partition (the ESP), so
+as btrfs with `compress=zstd:1`. The kernel stays on its own partition (the ESP), so
 no separate `/boot` is needed. Programs and source code shrink to about 40-50 %. LLM weights
 hardly shrink (about 90 %), and btrfs mostly stores such files uncompressed.
+Level 1 is the fastest that `mkfs.btrfs` accepts: on the phone it compresses 1.5 times as fast as
+the default level 3 (310-370 against 210-230 MB/s on one core) and takes about 2 % more space.
 
 One build runs on both filesystems: the initramfs mounts what it finds and makes the line for
 `/` in `/etc/fstab` match, so updates work the same way. To set other options, edit that line;
@@ -316,7 +318,7 @@ make build
 make flash-os
 # 3. restore; take what you need from ~/system.tgz by hand
 ssh ubuntu@s20fe.local 'tar -C /home/ubuntu -xpf -' < home.tar
-findmnt -no FSTYPE,OPTIONS /            # on the phone: btrfs, compress=zstd:3
+findmnt -no FSTYPE,OPTIONS /            # on the phone: btrfs, compress=zstd:1
 ```
 
 Docker images and volumes (`/var/lib/docker`, `/var/lib/containerd`) are not in this backup.

@@ -1,7 +1,7 @@
 # Sourced by /init before userdata is mounted: root may be ext4 or btrfs (ROOT_FS in
 # config.env, chosen when the phone is flashed). Every build has to start on both.
 
-S20FE_BTRFS_OPTS=noatime,compress=zstd:3
+S20FE_BTRFS_OPTS=noatime,compress=zstd:1
 
 # Mount $ROOT on /newroot; on failure print why (init shows it on the screen).
 s20fe_mount_root() {
