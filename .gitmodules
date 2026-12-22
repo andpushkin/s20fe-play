@@ -1,5 +1,5 @@
-[submodule "linux-snapdragon865"]
-	path = linux-snapdragon865
-	url = https://github.com/andpushkin/linux-snapdragon865.git
+[submodule "linux-s20fe5g"]
+	path = linux-s20fe5g
+	url = https://github.com/andpushkin/linux-s20fe5g.git
 	branch = s20fe-7.3
 	shallow = true

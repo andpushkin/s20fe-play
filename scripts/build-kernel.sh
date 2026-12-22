@@ -6,8 +6,8 @@ export ARCH=arm64 LLVM=1
 
 fetch_r8q_arch
 
-# linux-snapdragon865/ is a submodule: Linux 7.3.x with the phone's patches (scripts/update-kernel.sh)
-[ -f "$KSRC/Makefile" ] || die "no kernel source in linux-snapdragon865/ (git submodule update --init linux-snapdragon865)"
+# linux-s20fe5g/ is a submodule: Linux 7.3.x with the phone's patches (scripts/update-kernel.sh)
+[ -f "$KSRC/Makefile" ] || die "no kernel source in linux-s20fe5g/ (git submodule update --init linux-s20fe5g)"
 
 log "staging initramfs (r8q-arch init + static arm64 busybox)"
 rm -rf "$WORK/initramfs"

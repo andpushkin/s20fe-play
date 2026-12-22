@@ -14,7 +14,7 @@
 #   make deploy-kernel  push a rebuilt kernel to the running phone
 #   make update       replace the running phone's Ubuntu with the new build over
 #                     ssh (rootfs + kernel; keeps /home, host keys, passwords)
-#   make kernel-update  merge the newest 7.3.x release into linux-snapdragon865/ (the kernel
+#   make kernel-update  merge the newest 7.3.x release into linux-s20fe5g/ (the kernel
 #                     fork); ARGS=--check only says what is available
 #   make rescue-kernel  phone does not start after a kernel update: put a kernel package
 #                     from work/rescue/ back on its boot partition (download mode)
@@ -85,12 +85,12 @@ $(OUT)/Image: work/linux.rev config/server.config versions.env scripts/build-ker
 	$(RUN_USER) ./scripts/build-kernel.sh
 
 # the kernel source, a submodule
-linux-snapdragon865/Makefile:
-	git submodule update --init linux-snapdragon865
-# changes with the commit of linux-snapdragon865/ and with uncommitted edits in it, and only then
-work/linux.rev: linux-snapdragon865/Makefile FORCE
+linux-s20fe5g/Makefile:
+	git submodule update --init linux-s20fe5g
+# changes with the commit of linux-s20fe5g/ and with uncommitted edits in it, and only then
+work/linux.rev: linux-s20fe5g/Makefile FORCE
 	@mkdir -p work
-	@{ git -C linux-snapdragon865 rev-parse HEAD; git -C linux-snapdragon865 diff HEAD | sha1sum; } > $@.new
+	@{ git -C linux-s20fe5g rev-parse HEAD; git -C linux-s20fe5g diff HEAD | sha1sum; } > $@.new
 	@if cmp -s $@.new $@; then rm $@.new; else mv $@.new $@; fi
 FORCE:
 

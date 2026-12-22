@@ -140,7 +140,7 @@ kernel() {
   ln -s ../s20fe-kernel-check.service "$D/usr/lib/systemd/system/multi-user.target.wants/"
   # a kernel release like 7.4.0-rc1 sorts before 7.4.0 when written 7.4.0~rc1
   build_deb "$D" s20fe-kernel \
-    "${KREL//-/\~}.s20fe$(stamp linux-snapdragon865 versions.env config/server.config initramfs scripts/build-kernel.sh scripts/lib.sh Dockerfile packaging/kernel scripts/build-debs.sh)" \
+    "${KREL//-/\~}.s20fe$(stamp linux-s20fe5g versions.env config/server.config initramfs scripts/build-kernel.sh scripts/lib.sh Dockerfile packaging/kernel scripts/build-debs.sh)" \
     arm64 "KREL=$KREL"
 }
 
