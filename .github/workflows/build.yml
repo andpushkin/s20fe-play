@@ -25,7 +25,7 @@ on:
       - config/**
       - initramfs/**
       - overlay/**
-      - linux
+      - linux-snapdragon865
       - keys/**
       - packaging/**
       - scripts/build-kernel.sh
@@ -86,7 +86,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - id: src
-        run: echo "linux=$(git rev-parse HEAD:linux)" >> "$GITHUB_OUTPUT"
+        run: echo "linux=$(git rev-parse HEAD:linux-snapdragon865)" >> "$GITHUB_OUTPUT"
       - id: cache
         uses: actions/cache@v6
         with:
@@ -102,7 +102,7 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/local/.ghcup
       - name: Check out the kernel source
         if: steps.cache.outputs.cache-hit != 'true'
-        run: git submodule update --init linux
+        run: git submodule update --init linux-snapdragon865
       - name: Build the kernel
         if: steps.cache.outputs.cache-hit != 'true'
         env:

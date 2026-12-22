@@ -14,8 +14,8 @@
 #   make deploy-kernel  push a rebuilt kernel to the running phone
 #   make update       replace the running phone's Ubuntu with the new build over
 #                     ssh (rootfs + kernel; keeps /home, host keys, passwords)
-#   make kernel-update  merge the newest 7.3.x release into linux/ (the kernel fork);
-#                     ARGS=--check only says what is available
+#   make kernel-update  merge the newest 7.3.x release into linux-snapdragon865/ (the kernel
+#                     fork); ARGS=--check only says what is available
 #   make rescue-kernel  phone does not start after a kernel update: put a kernel package
 #                     from work/rescue/ back on its boot partition (download mode)
 #   make mnn          build the GPU LLM engine (MNN) and the model converter, install
@@ -85,12 +85,12 @@ $(OUT)/Image: work/linux.rev config/server.config versions.env scripts/build-ker
 	$(RUN_USER) ./scripts/build-kernel.sh
 
 # the kernel source, a submodule
-linux/Makefile:
-	git submodule update --init linux
-# changes with the commit of linux/ and with uncommitted edits in it, and only then
-work/linux.rev: linux/Makefile FORCE
+linux-snapdragon865/Makefile:
+	git submodule update --init linux-snapdragon865
+# changes with the commit of linux-snapdragon865/ and with uncommitted edits in it, and only then
+work/linux.rev: linux-snapdragon865/Makefile FORCE
 	@mkdir -p work
-	@{ git -C linux rev-parse HEAD; git -C linux diff HEAD | sha1sum; } > $@.new
+	@{ git -C linux-snapdragon865 rev-parse HEAD; git -C linux-snapdragon865 diff HEAD | sha1sum; } > $@.new
 	@if cmp -s $@.new $@; then rm $@.new; else mv $@.new $@; fi
 FORCE:
 

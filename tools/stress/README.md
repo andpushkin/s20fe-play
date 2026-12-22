@@ -40,7 +40,7 @@ tools/stress/run.sh gpuload 2700 "$RAW; ./gpu-reload.sh 25 > out/gpuload.log 2>&
 tools/stress/run.sh chat 1800 './thermlog.sh 1800 > out/therm.log & ./chat-cycle.sh 100 > out/chat.log; wait'
 ```
 
-Results with the UEFI RAM reserved ([patch](https://github.com/andpushkin/linux/commit/33b749d10286c8c89538ee4c5edd236bd25be386)): the swap storm
+Results with the UEFI RAM reserved ([patch](https://github.com/andpushkin/linux-snapdragon865/commit/33b749d10286c8c89538ee4c5edd236bd25be386)): the swap storm
 ran 15 minutes, the GPU loads 45 minutes (8 loads), and the chat run 30 minutes (5 loads,
 10 long answers at 3.5 tokens/s) without a crash. Without the reservation, the storm
 crashed within 5-150 s and the GPU loads within about 3.5 minutes. In the chat run the

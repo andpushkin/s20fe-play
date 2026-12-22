@@ -6,12 +6,12 @@ tools reproduce the crash and show what each core was doing just before it stopp
 
 ## Kernel modules
 
-Build them against the kernel tree that `make kernel` leaves in `work/`, inside the builder
+Build them after `make kernel` (its output is in `work/kbuild/`), inside the builder
 container:
 
 ```sh
 docker run --rm -u $(id -u):$(id -g) -v $PWD:/src -w /src -e HOME=/src/work/.home s20fe-builder \
-  make -C work/linux-<version> O=/src/work/kbuild ARCH=arm64 LLVM=1 M=/src/tools/wedge modules
+  make -C linux-snapdragon865 O=/src/work/kbuild ARCH=arm64 LLVM=1 M=/src/tools/wedge modules
 ```
 
 | Module | What it does |
