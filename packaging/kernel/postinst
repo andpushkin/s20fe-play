@@ -17,12 +17,18 @@ if ! ls "$E/EFI/BOOT/BOOTAA64.EFI" >/dev/null 2>&1; then  # (also mounts the ESP
   echo "s20fe-kernel: no boot partition at $E: the boot kernel was not changed"
   exit 0
 fi
+# the RAM system needs this kernel's modules (full path: apt's PATH has no /usr/local/sbin)
+refresh_ram() {
+  [ -s "$E/s20fe-ram/ram.tar.gz" ] && [ -x /usr/local/sbin/s20fe-ram ] || return 0
+  /usr/local/sbin/s20fe-ram refresh || echo "s20fe-kernel: the RAM system was not updated (s20fe-ram refresh)"
+}
 DTB_VARIANT=simpledrm
 [ -r /etc/s20fe/device.conf ] && . /etc/s20fe/device.conf
 DTB=$K/r8q-$DTB_VARIANT.dtb
 [ -s "$DTB" ] || { echo "s20fe-kernel: no $DTB (DTB_VARIANT=$DTB_VARIANT in /etc/s20fe/device.conf)" >&2; exit 1; }
 if cmp -s "$K/Image" "$E/EFI/BOOT/BOOTAA64.EFI" && cmp -s "$DTB" "$E/r8q.dtb"; then
   echo "s20fe-kernel: kernel $KREL is already on the boot partition"
+  refresh_ram
   exit 0
 fi
 # put SRC DST: copy, check, then rename, so a power cut cannot leave half a kernel
@@ -47,10 +53,7 @@ echo 2 > "$E/s20fe-trial"
 mv -f "$E/EFI/BOOT/BOOTAA64.EFI.new" "$E/EFI/BOOT/BOOTAA64.EFI"
 mv -f "$E/r8q.dtb.new" "$E/r8q.dtb"
 sync
-# the RAM system (s20fe-ram) needs this kernel's modules
-if [ -s "$E/s20fe-ram/ram.tar.gz" ] && command -v s20fe-ram >/dev/null; then
-  s20fe-ram refresh || echo "s20fe-kernel: the RAM system was not updated (s20fe-ram refresh)"
-fi
+refresh_ram
 echo "s20fe-kernel: kernel $KREL installed on the boot partition; it starts after a reboot"
 echo "s20fe-kernel: it is on trial: after two starts that fail, or one without a network,"
 echo "s20fe-kernel: the previous kernel comes back (journalctl -u s20fe-kernel-check)"
