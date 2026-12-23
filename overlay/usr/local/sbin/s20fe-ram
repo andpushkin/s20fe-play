@@ -1,0 +1,54 @@
+#!/bin/sh
+# The RAM system: a small Ubuntu with ssh that runs from RAM and leaves the phone's disk free,
+# to convert, check or repair it. It has this phone's address, ssh keys and password.
+#   s20fe-ram boot            restart into it, once; the restart after that is a normal one
+#   s20fe-ram install FILE    put it on the boot partition (FILE: ram.tar.gz from `make ramfs`)
+#   s20fe-ram refresh         copy this phone's settings and kernel modules for it again
+#   s20fe-ram status
+# It also starts by itself when the disk cannot be mounted. The disk there: /dev/disk/by-partlabel/userdata
+set -eu
+D=/boot/efi/s20fe-ram
+die() { echo "s20fe-ram: $*" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || die "run it with sudo"
+ls /boot/efi/EFI >/dev/null 2>&1 || die "no boot partition at /boot/efi"
+umask 077
+# put FILE NAME: copy to the boot partition, check, then rename
+put() { cp "$1" "$D/$2.new" && sync && cmp "$1" "$D/$2.new" && mv -f "$D/$2.new" "$D/$2" || { rm -f "$D/$2.new"; die "writing $D/$2 failed"; }; }
+refresh() {
+  [ ! -f /etc/s20fe-ram ] || die "this is the RAM system"
+  T=$(mktemp -d /run/s20fe-ram.XXXXXX); trap 'rm -rf "$T"' EXIT
+  mkdir "$T/etc"
+  awk -F: 'NR==FNR { if ($3 >= 1000 && $3 < 60000) u[$1]=1; next } $1 in u { print $1 ":" $2 }' /etc/passwd /etc/shadow > "$T/etc/s20fe-ram.shadow"
+  cd /
+  set -- etc/hostname etc/hosts etc/localtime etc/timezone etc/netplan etc/systemd/network etc/ssh/ssh_host_* etc/ssh/sshd_config.d etc/s20fe home/*/.ssh/authorized_keys
+  for p; do shift; [ ! -e "$p" ] && [ ! -L "$p" ] || set -- "$@" "$p"; done
+  tar --format=gnu --numeric-owner -czf "$T/local.tar.gz" -C "$T" etc/s20fe-ram.shadow -C / "$@"
+  put "$T/local.tar.gz" local.tar.gz
+  keep=""
+  for k in $(printf '%s\n' "$(uname -r)" "$(cat /usr/lib/s20fe-kernel/kernel.release 2>/dev/null)" | sort -u); do
+    [ -d "/usr/lib/modules/$k" ] || continue
+    keep="$keep modules-$k.tar.gz"
+    tar --format=gnu --numeric-owner -czf "$T/m.tar.gz" --exclude="usr/lib/modules/$k/kernel/sound" \
+      --exclude="usr/lib/modules/$k/kernel/drivers/gpu" --exclude="usr/lib/modules/$k/kernel/drivers/media" \
+      --exclude="usr/lib/modules/$k/kernel/drivers/infiniband" --exclude="usr/lib/modules/$k/kernel/drivers/net/ethernet" "usr/lib/modules/$k"
+    put "$T/m.tar.gz" "modules-$k.tar.gz"
+  done
+  for f in "$D"/modules-*.tar.gz; do case " $keep " in *" ${f##*/} "*) ;; *) rm -f "$f";; esac; done
+}
+case "${1:-}" in
+  install)
+    F=${2:?usage: s20fe-ram install FILE}
+    tar -tzf "$F" | grep -q '^\./usr/lib/systemd/systemd$' || die "$F is not a RAM system"
+    mkdir -p "$D"; put "$F" ram.tar.gz; refresh
+    echo "s20fe-ram: installed. Start it with: s20fe-ram boot" ;;
+  refresh) [ -s "$D/ram.tar.gz" ] || exit 0; refresh ;;
+  boot)
+    [ -s "$D/ram.tar.gz" ] || die "not installed (s20fe-ram install FILE)"
+    refresh; : > "$D/boot"; sync
+    echo "s20fe-ram: restarting into the RAM system; ssh as usual in about a minute"
+    systemctl reboot ;;
+  status)
+    [ ! -f /etc/s20fe-ram ] || echo "this is the RAM system; a restart goes back to the normal one"
+    ls -la "$D" 2>/dev/null || echo "not installed"; df -h /boot/efi | tail -1 ;;
+  *) sed -n '2,/^set -eu/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 1 ;;
+esac

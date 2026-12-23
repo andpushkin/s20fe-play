@@ -1,0 +1,82 @@
+#!/bin/bash
+# Change the phone's root from ext4 to btrfs (zstd:1) in place, keeping every file. Back up first.
+#   1. sudo s20fe-ram boot              the RAM system: the disk is free there
+#   2. sudo s20fe-to-btrfs convert      there: e2fsck, btrfs-convert, btrfs check, compare every file
+#   3. sudo reboot                      the normal system, now on btrfs
+#   4. sudo s20fe-to-btrfs finish       drop the ext4 snapshot, compress what is there, rebalance
+# Undo between 2 and 4: in the RAM system, btrfs-convert -r /dev/disk/by-partlabel/userdata
+# 2 and 4 run as a service (a lost connection does not stop them): journalctl -fu s20fe-to-btrfs
+set -uo pipefail
+D=/dev/disk/by-partlabel/userdata
+die() { echo "RESULT: FAILED: $*"; exit 1; }
+say() { echo "== $(date +%T) $*"; }
+
+# every entry below $1: type, mode, owner, time, xattrs, link target, content hash
+manifest() { python3 -I - "$1" <<'P'
+import hashlib, os, stat, sys
+r = sys.argv[1]
+for a, ds, fs in os.walk(r):
+    ds.sort()
+    if a == r: ds[:] = [d for d in ds if d not in ("ext2_saved", "lost+found")]
+    for n in ds + sorted(fs):
+        p = os.path.join(a, n); s = os.lstat(p); d = ""
+        x = {k: os.getxattr(p, k, follow_symlinks=False).hex() for k in sorted(os.listxattr(p, follow_symlinks=False))}
+        if stat.S_ISLNK(s.st_mode): d = os.readlink(p)
+        elif stat.S_ISREG(s.st_mode):
+            h = hashlib.sha256()
+            with open(p, "rb") as f:
+                while b := f.read(1 << 20): h.update(b)
+            d = f"{s.st_size}:{s.st_nlink}:{h.hexdigest()}"
+        elif stat.S_ISCHR(s.st_mode) or stat.S_ISBLK(s.st_mode): d = str(s.st_rdev)
+        print(repr(os.path.relpath(p, r)), oct(s.st_mode), s.st_uid, s.st_gid, s.st_mtime_ns, x, repr(d))
+P
+}
+
+convert() {
+  [ -f /etc/s20fe-ram ] || die "start the RAM system first: s20fe-ram boot"
+  ! grep -q " ext4 " /proc/mounts || die "an ext4 file system is mounted: unmount it"
+  [ "$(blkid -p -s TYPE -o value $D)" = ext4 ] || die "$D is not ext4"
+  C=/sys/class/power_supply/max170xx_battery/capacity
+  [ ! -r $C ] || [ "$(cat $C)" -ge 40 ] || die "battery below 40 %"
+  say "checking ext4"; e2fsck -f -p $D; [ $? -le 1 ] || die "ext4 needs a repair; not converted"
+  say "converting: do not switch the phone off"
+  btrfs-convert --no-progress -L $D || die "btrfs-convert; ext4 check: $(e2fsck -fn $D 2>&1 | tail -n 1)"
+  say "checking btrfs"; btrfs check --readonly $D 2>&1 | grep -v 'not fully aligned'
+  [ "${PIPESTATUS[0]}" = 0 ] || die "btrfs check (undo: btrfs-convert -r $D)"
+  say "comparing every file with the original"; mkdir -p /run/s20fe-b /run/s20fe-x
+  mount -t btrfs -o ro,noatime $D /run/s20fe-b && mount -t ext4 -o loop,ro,noload /run/s20fe-b/ext2_saved/image /run/s20fe-x || die "cannot mount both"
+  manifest /run/s20fe-b > /run/s20fe-b.txt & p=$!
+  manifest /run/s20fe-x > /run/s20fe-x.txt; a=$?; wait $p; b=$?
+  umount /run/s20fe-x /run/s20fe-b
+  [ $a$b = 00 ] && [ -s /run/s20fe-b.txt ] || die "reading the files"
+  cmp -s /run/s20fe-b.txt /run/s20fe-x.txt || die "files differ: diff /run/s20fe-x.txt /run/s20fe-b.txt (undo: btrfs-convert -r $D)"
+  echo "RESULT: OK, $(wc -l < /run/s20fe-b.txt) entries identical. Restart, then: s20fe-to-btrfs finish"
+}
+
+finish() {
+  [ "$(findmnt -no FSTYPE /)" = btrfs ] || die "/ is not btrfs"
+  if [ -f /ext2_saved/image ]; then
+    say "removing the ext4 snapshot"; btrfs subvolume delete -c /ext2_saved && btrfs subvolume sync / || die "removing it"
+  fi
+  say "compressing (not ~/models: LLM weights hardly shrink)"; P=()
+  for p in /*; do case $p in /home|/proc|/sys|/dev|/run|/tmp|/boot|/mnt|/media) ;; *) [ -d "$p" ] && [ ! -L "$p" ] && P+=("$p");; esac; done
+  for p in /.s20fe-old /home/*/* /home/*/.[!.]*; do
+    case $p in */models) ;; *) { [ -d "$p" ] || [ -f "$p" ]; } && [ ! -L "$p" ] && P+=("$p");; esac
+  done
+  btrfs filesystem defragment -r -czstd -L 1 "${P[@]}" || echo "some files were not compressed"
+  say "rebalancing: rewrites the whole disk once, about 20 minutes for 40 GB"
+  btrfs balance start -f -d -mconvert=dup -sconvert=dup / || die "btrfs balance (run finish again)"
+  btrfs device stats / | awk '$2 != 0'; df -h / | tail -n 1; echo "RESULT: OK"
+}
+
+[ "$(id -u)" = 0 ] || { echo "run it with sudo" >&2; exit 1; }
+case "${1:-}" in
+  convert|finish)
+    if [ "${S20FE_UNIT:-}" = 1 ]; then "$1"; exit; fi
+    systemctl reset-failed s20fe-to-btrfs.service 2>/dev/null
+    since=$(date +%s)
+    systemd-run -q --unit=s20fe-to-btrfs --setenv=S20FE_UNIT=1 "$0" "$1" || exit 1
+    journalctl -fu s20fe-to-btrfs --since "@$since" -o cat | sed '/^RESULT/q'
+    ;;
+  *) sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//'; exit 1 ;;
+esac

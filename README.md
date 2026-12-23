@@ -236,6 +236,7 @@ before (`journalctl -u s20fe-kernel-check`, `logs/kernel-trial.txt` on the boot 
 | It hangs while starting | hold **Volume Down + Side** until the phone restarts; after the second time the previous kernel comes back |
 | It starts without a network | nothing: after 15 minutes it restarts with the previous kernel |
 | It runs, but something is broken | `echo 0 \| sudo tee /boot/efi/s20fe-trial && sudo reboot` puts the previous kernel back |
+| The disk cannot be mounted | the [RAM system](#ram-system-ssh-with-the-disk-free) starts, if it is installed: `ssh` in and repair the disk |
 | It dies so early that nothing of the above helps | `make usb`, `make rescue-kernel`: writes a kernel package from `work/rescue/` to the boot partition in download mode; Ubuntu and your files stay |
 
 ### From GitHub CI: `cloudupdate`
@@ -306,26 +307,47 @@ One build runs on both filesystems: the initramfs mounts what it finds and makes
 `/` in `/etc/fstab` match, so updates work the same way. To set other options, edit that line;
 it is kept until the next `make update` or `cloudupdate`.
 
-**Changing a phone from ext4 to btrfs erases it**, so back up first. From the PC:
+**Changing a running phone from ext4 to btrfs** keeps every file. It needs the
+[RAM system](#ram-system-ssh-with-the-disk-free). Back up first. In tests ext4 was intact after
+the conversion was cut off halfway, but only a backup covers every accident.
 
 ```sh
-# 1. back up; stop programs that write to these folders first (docker, tailscaled, ...)
-ssh -t ubuntu@s20fe.local 'sudo tar -C / -czf /home/ubuntu/system.tgz etc root srv var/lib/tailscale && sudo chown ubuntu: /home/ubuntu/system.tgz'
-ssh ubuntu@s20fe.local 'tar -C /home/ubuntu -cf - .' > home.tar
-tar -tf home.tar > /dev/null && echo "backup is readable"
-# 2. set ROOT_FS=btrfs in config.env, then build and flash (ERASES the phone)
-make build
-make flash-os
-# 3. restore; take what you need from ~/system.tgz by hand
-ssh ubuntu@s20fe.local 'tar -C /home/ubuntu -xpf -' < home.tar
-findmnt -no FSTYPE,OPTIONS /            # on the phone: btrfs, compress=zstd:1
+sudo s20fe-ram boot                # on the phone: restart into the RAM system, log in again
+sudo s20fe-to-btrfs convert        # e2fsck, btrfs-convert, btrfs check, compares every file
+sudo reboot                        # the normal system, now on btrfs
+sudo s20fe-to-btrfs finish         # drops the ext4 snapshot, compresses, rebalances
 ```
 
-Docker images and volumes (`/var/lib/docker`, `/var/lib/containerd`) are not in this backup.
+With 40 GB in use, `convert` takes about 10 minutes and `finish` about 20 (the phone works
+meanwhile). Until `finish` it can be undone from the RAM system:
+`sudo btrfs-convert -r /dev/disk/by-partlabel/userdata`.
+
+A converted phone logs one line per start, `tree block not nodesize aligned`, and `btrfs check`
+prints many like it. They are harmless with the phone's 4 KB pages, and a rebalance does not
+remove them. Only a freshly formatted btrfs (`make flash-os`, which erases the phone) has none.
 
 **Older kernels cannot start a btrfs phone.** Builds from before `ROOT_FS` mount only ext4.
 `cloudupdate --allow-downgrade` refuses them, but `apt` and `make rescue-kernel` do not check:
 keep a newer `s20fe-kernel` package in `work/rescue/`.
+
+## RAM system: ssh with the disk free
+
+A small Ubuntu on the boot partition that runs from RAM (about 370 MB of it). The phone's disk
+is not mounted there, so it can be checked, converted, repaired or restored from a backup.
+It has the phone's own address, ssh keys and password.
+
+```sh
+make ramfs ARGS=--install          # on the PC: build it and put it on the running phone
+sudo s20fe-ram boot                # on the phone: start it once; about a minute later, ssh as usual
+sudo reboot                        # back to the normal system
+```
+
+- The disk is `/dev/disk/by-partlabel/userdata`. `e2fsck`, `btrfs`, `rsync` and `sgdisk` are there.
+- It also **starts by itself when the disk cannot be mounted**.
+- Everything written there is gone after a restart.
+- It keeps a copy of the phone's settings and kernel modules. Kernel updates renew it; after
+  changing Wi-Fi, the password or ssh keys run `sudo s20fe-ram refresh`.
+- That copy includes the Wi-Fi password and ssh host keys, readable only by root.
 
 ## Battery charge limit
 
@@ -983,7 +1005,7 @@ Makefile              entry point
 versions.env          pinned upstream versions
 linux-s20fe5g/        the kernel source, a submodule: Linux 7.3.x with the phone's patches
 config/server.config  kernel config additions for a server (containers, netfilter, wireguard)
-initramfs/            hooks added to the r8q-arch initramfs: root on ext4 or btrfs, updates, kernel trial
+initramfs/            hooks added to the r8q-arch initramfs: root on ext4 or btrfs, RAM system, updates, kernel trial
 overlay/              files the s20fe-addons package installs on the phone
 packaging/            package metadata and install scripts (s20fe-addons, s20fe-kernel, s20fe-llm)
 keys/                 public keys phones trust: releases (cloudupdate) and the apt repository

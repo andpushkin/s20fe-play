@@ -47,6 +47,10 @@ echo 2 > "$E/s20fe-trial"
 mv -f "$E/EFI/BOOT/BOOTAA64.EFI.new" "$E/EFI/BOOT/BOOTAA64.EFI"
 mv -f "$E/r8q.dtb.new" "$E/r8q.dtb"
 sync
+# the RAM system (s20fe-ram) needs this kernel's modules
+if [ -s "$E/s20fe-ram/ram.tar.gz" ] && command -v s20fe-ram >/dev/null; then
+  s20fe-ram refresh || echo "s20fe-kernel: the RAM system was not updated (s20fe-ram refresh)"
+fi
 echo "s20fe-kernel: kernel $KREL installed on the boot partition; it starts after a reboot"
 echo "s20fe-kernel: it is on trial: after two starts that fail, or one without a network,"
 echo "s20fe-kernel: the previous kernel comes back (journalctl -u s20fe-kernel-check)"

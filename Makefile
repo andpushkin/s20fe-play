@@ -18,6 +18,8 @@
 #                     fork); ARGS=--check only says what is available
 #   make rescue-kernel  phone does not start after a kernel update: put a kernel package
 #                     from work/rescue/ back on its boot partition (download mode)
+#   make ramfs        build the RAM system: a small Ubuntu with ssh that runs from RAM with
+#                     the disk free; ARGS=--install also puts it on the running phone
 #   make mnn          build the GPU LLM engine (MNN) and the model converter, install
 #                     s20fe-llm on the phone
 #   make llm-convert MODEL=ornith-ai/Ornith-1.5-9B
@@ -51,7 +53,7 @@ OUT := work/out
 MNN_RT := work/mnn/phone/llm_demo
 CDSP_RT := work/cdsp/phone/usr/bin/cdsp-hello
 
-.PHONY: help all build kernel-update rescue-kernel image config usb usb-status info download flash flash-os images install net tether mnn llm-convert chat serve \
+.PHONY: help all build ramfs kernel-update rescue-kernel image config usb usb-status info download flash flash-os images install net tether mnn llm-convert chat serve \
         debs addons-deb kernel-deb llm-deb cdsp-deb cdsp install-debs \
         ssh wifi-ip deploy-kernel update kernel uefi vbmeta rootfs rootfs-base shell clean distclean
 .DEFAULT_GOAL := help
@@ -118,6 +120,12 @@ $(OUT)/rootfs.tar.zst: $(OUT)/rootfs-base.tar.zst $(OUT)/Image $(MNN_RT) $(CDSP_
                        $(shell find packaging/kernel packaging/llm packaging/cdsp -type f) scripts/llm-chat.sh
 	@$(WORKDIRS)
 	$(RUN_ROOT) ./scripts/finish-rootfs.sh; rc=$$?; $(FIXOWN); exit $$rc
+
+# the RAM system (s20fe-ram on the phone)
+ramfs: $(OUT)/ram.tar.gz
+	@[ "$(ARGS)" != --install ] || ./scripts/install-ramfs.sh
+$(OUT)/ram.tar.gz: $(OUT)/rootfs-base.tar.zst scripts/build-ramfs.sh scripts/chroot.sh
+	$(RUN_ROOT) ./scripts/build-ramfs.sh; rc=$$?; $(FIXOWN); exit $$rc
 
 images: $(OUT)/userdata.simg
 $(OUT)/userdata.simg: $(OUT)/rootfs.tar.zst $(OUT)/Image scripts/make-images.sh
