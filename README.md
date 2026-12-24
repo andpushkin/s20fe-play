@@ -22,7 +22,7 @@ besides Docker. Flashing works from Linux, or from Windows through WSL2.
 | Storage | the whole `userdata` partition as `/` (about 106 GB on a 128 GB phone), grown on first boot; ext4, or btrfs with zstd compression ([`ROOT_FS`](#compressed-root-filesystem-btrfs)) |
 | Memory | the phone's RAM (6 or 8 GB by model), with swap in compressed RAM (zram, half the RAM, `ZRAM_SIZE`); no swap on the disk by default (`SWAP_SIZE`, [why](#crashes-when-memory-runs-out)) |
 | Network | Wi-Fi (QCA6390, joins your network at boot), USB Ethernet gadget (`172.16.42.1`) |
-| Power | battery held at 75–80 % while plugged in (adjustable), charge current capped at 1 A, suspend disabled |
+| Power | battery held at 75–80 % while plugged in (adjustable), [9 V fast charging](#fast-charging-and-battery-temperature) (AFC, QC 2.0; up to 15 W), suspend disabled |
 | Screen | text console that shows the IP address whenever the network changes; landscape with a large font; turns off after 1 min (AMOLED burn-in), on again by touch or any button |
 | GPU | Adreno 650 for compute: OpenCL 3.1 (Mesa rusticl) and Vulkan (Mesa turnip), e.g. to run LLMs ([below](#gpu-and-local-llms-opencl)) |
 | DSP | Hexagon 698 compute DSP (cDSP, v66 with HVX) through FastRPC on `/dev/fastrpc-cdsp` ([below](#compute-dsp-hexagon-cdsp)) |
@@ -371,6 +371,36 @@ slowly drains down to it. The driver checks the battery once a minute.
 Changes made through sysfs last until the next reboot. To change the default, set
 `CHARGE_LIMIT` / `CHARGE_RESUME` in `config.env` and run `make build update`, or edit
 `/etc/modprobe.d/s20fe-charge-limit.conf` on the phone.
+
+## Fast charging and battery temperature
+
+With a wall charger that supports **Samsung AFC** or **Qualcomm Quick Charge 2.0/3.0**, the
+phone asks for 9 V when it is plugged in: about 15 W instead of 10 W. To see what it got:
+
+```sh
+journalctl -k | grep max77705-usbc | tail     # "charger switched to 9 V (AFC)"
+cat /sys/class/power_supply/max77705-charger/temp              # battery, 262 = 26.2 °C
+cat /sys/class/power_supply/max170xx_battery/current_now       # into the battery, in µA
+```
+
+- **A PC's USB port gives 5 V only**, and the phone takes 0.7 A from it.
+- **USB PD is not supported yet**, nor is Samsung's 25 W charging (PD PPS). A charger with
+  only those works at 5 V.
+- **The [charge limit](#battery-charge-limit) still applies**: between 75 and 80 % the battery
+  is not charged, whatever the charger.
+- **The battery's temperature limits charging**, as on the stock system: nothing below 0 °C
+  and from 50 °C, 400 mA below 5 °C, 1 A below 15 °C, 1.55 A and 4.15 V from 42 °C. If the
+  sensor cannot be read, the limit is 1 A and the charger stays at 5 V.
+  (`max170xx_battery/temp`, from the fuel gauge, is not a measurement.)
+
+`FAST_CHARGE` (`yes`/`no`) and `CHARGE_CURRENT` (mA) are in `/etc/s20fe/charge.conf` on the
+phone and count from the next boot; for new builds set them in `config.env`. To change them
+until the next reboot:
+
+```sh
+echo 0 | sudo tee /sys/module/max77705_usbc/parameters/hv_charging    # from the next plug-in
+echo 1000000 | sudo tee /sys/class/power_supply/max77705-charger/constant_charge_current   # 1 A
+```
 
 ## GPU and local LLMs (OpenCL)
 
@@ -948,6 +978,8 @@ Frigate; Ornith-9B does not.
 | `SWAP_SIZE` | swap file `/swapfile` on the disk, e.g. `2G`; default `0` = none (it makes the [memory crash](#crashes-when-memory-runs-out) more likely) |
 | `ROOT_FS` | filesystem of a new installation: `ext4` (default) or [`btrfs`](#compressed-root-filesystem-btrfs) with compression; updates keep what the phone has |
 | `CHARGE_LIMIT`, `CHARGE_RESUME` | battery charge limit, default 80 % / 75 %; `100` = no limit |
+| `FAST_CHARGE` | `yes` (default): ask wall chargers for 9 V ([fast charging](#fast-charging-and-battery-temperature)); `no`: always 5 V |
+| `CHARGE_CURRENT` | highest battery charge current in mA, default `3150` (stock); e.g. `1000` is slower and gentler on the battery |
 | `WIFI_SSID`, `WIFI_PASSWORD`, `WIFI_COUNTRY` | network the server joins |
 | `WIFI_MAC` | fixed Wi-Fi MAC (generated), so the DHCP address stays the same |
 | `SSH_AUTHORIZED_KEYS_FILE` | extra public key(s) to authorize |

@@ -45,6 +45,7 @@ etc/ssh/sshd_config.d/20-s20fe-auth.conf
 etc/s20fe/ssh-user.conf
 etc/modprobe.d/s20fe-charge-limit.conf
 etc/s20fe/swap.conf
+etc/s20fe/charge.conf
 etc/s20fe/device.conf
 etc/s20fe/screen.conf
 EOF

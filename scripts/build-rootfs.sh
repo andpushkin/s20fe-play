@@ -171,6 +171,8 @@ cat > "$R/etc/modprobe.d/s20fe-charge-limit.conf" <<MOD
 # (set from CHARGE_LIMIT / CHARGE_RESUME in config.env). 100 = no limit.
 options max77705_charger charge_end_threshold=$CL charge_start_threshold=$CR
 MOD
+# 9 V charging and the charge current limit in mA (read by r8q-battery.service at boot)
+printf 'FAST_CHARGE=%s\nCHARGE_CURRENT=%s\n' "${FAST_CHARGE:-yes}" "${CHARGE_CURRENT:-3150}" > "$R/etc/s20fe/charge.conf"
 
 # device settings and cloudupdate source
 printf 'DTB_VARIANT=%s\nGPU=%s\nCDSP=%s\n' "${DTB_VARIANT:-simpledrm}" "${GPU:-yes}" "${CDSP:-yes}" > "$R/etc/s20fe/device.conf"

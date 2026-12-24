@@ -9,6 +9,9 @@ ConditionPathExists=!/sys/class/power_supply/max77705-charger
 
 [Service]
 Type=oneshot
+# Defaults; /etc/s20fe/charge.conf (from config.env) overrides them. CHARGE_CURRENT in mA.
+Environment=FAST_CHARGE=yes CHARGE_CURRENT=3150
+EnvironmentFile=-/etc/s20fe/charge.conf
 ExecStart=modprobe gpi
 ExecStart=modprobe i2c-qcom-geni r8q_force_fifo=1
 ExecStart=sleep 2
@@ -16,9 +19,12 @@ ExecStart=modprobe max17042_battery
 ExecStart=modprobe max77705
 ExecStart=modprobe max77705_charger
 # sdp_ua: input limit on a PC USB port (500 mA spec is not enough to stay net positive).
-ExecStart=-modprobe max77705_usbc sdp_ua=700000
-# Battery charge current 1 A: gentle on a pack that stays plugged in 24/7.
-ExecStartPost=-/bin/sh -c 'C=/sys/class/power_supply/max77705-charger; for i in $(seq 20); do [ -e $C/constant_charge_current ] && break; sleep 1; done; echo 1000000 > $C/constant_charge_current'
+# hv_charging: ask wall chargers for 9 V (Samsung AFC, Qualcomm QC 2.0).
+ExecStart=-modprobe max77705_usbc sdp_ua=700000 hv_charging=${FAST_CHARGE}
+# Upper limit for the battery's charge current. The driver lowers it by the battery's
+# temperature, and a weak charger or a PC port limits it by the input current. An older
+# kernel does not watch the temperature (no "temp"): 1 A there.
+ExecStartPost=-/bin/sh -c 'C=/sys/class/power_supply/max77705-charger; for i in $(seq 20); do [ -e $C/constant_charge_current ] && break; sleep 1; done; I=${CHARGE_CURRENT}000; [ -e $C/temp ] || [ $I -lt 1000000 ] || I=1000000; echo $I > $C/constant_charge_current'
 RemainAfterExit=yes
 
 [Install]
